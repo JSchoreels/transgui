@@ -1308,9 +1308,9 @@ begin
   Ini.WriteInteger('NetWork', 'ConnectTimeout', i);
   // A positive timeout makes TCP and TLS handshakes cancellable.
   if i = 0 then
-    Http.FSock.ConnectionTimeout:=Http.Timeout
+    Http.Sock.ConnectionTimeout:=Http.Timeout
   else
-    Http.FSock.ConnectionTimeout:=i * 1000;
+    Http.Sock.ConnectionTimeout:=i * 1000;
 
   Http.Headers.NameValueSeparator:=':';
 end;
