@@ -229,6 +229,7 @@ Torrents=Torrents
 Unable to execute "%s"=Unable to execute "%s"
 Update blocklist=Update blocklist
 URL of a .torrent file or a magnet link=URL of a .torrent file or a magnet link
+Command outcome unknown. Check the server state before trying again.=Command outcome unknown. Check the server state before trying again.
 Columns setup=Columns setup
 Add torrent=Add torrent
 Delete a .torrent file after a successful addition=Delete a .torrent file after a successful addition

@@ -227,6 +227,7 @@ Torrents=Torrents
 Unable to execute "%s"=Impossible d'exécuter "%s"
 Update blocklist=Mettre à jour la liste de blocage
 URL of a .torrent file or a magnet link=URL d'un fichier .torrent ou magnet link
+Command outcome unknown. Check the server state before trying again.=Résultat de la commande inconnu. Vérifiez l’état du serveur avant de réessayer.
 Columns setup=Configurer les colonnes
 Add torrent=Ajouter torrent
 Delete a .torrent file after a successful addition=Supprimer le fichier torrent après l'avoir ajouté avec succès

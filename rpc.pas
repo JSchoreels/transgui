@@ -40,6 +40,7 @@ uses
 
 resourcestring
   sTransmissionAt = 'Transmission%s at %s:%s';
+  sUnknownOutcome = 'Command outcome unknown. Check the server state before trying again.';
 
 const
   DefaultRpcPath = '/transmission/rpc';
@@ -115,6 +116,7 @@ type
     FRPCVersion: integer;
     XTorrentSession: string;
     FMainThreadId: TThreadID;
+    FDisconnecting: LongInt;
     FRpcPath: string;
     FRefreshGeneration: array[TRefreshTypes] of cardinal;
     FFilePayloadGeneration: cardinal;
@@ -189,7 +191,8 @@ function EnsureOpenSSLLoaded(out ASSLName, AUtilName: string): boolean;
 
 implementation
 
-uses Main, ssl_openssl_lib, synafpc, blcksock, RpcResponse;
+uses Main, ssl_openssl_lib, synafpc, blcksock, RpcResponse, synsock
+  {$ifdef unix}, BaseUnix{$endif};
 
 var
   OpenSSLInitLock: TCriticalSection;
@@ -839,6 +842,18 @@ begin
   Result:=EnsureOpenSSLLoaded(ASSLName, AUtilName);
 end;
 
+function IsReadOnlyRpc(const Method: string): boolean;
+begin
+  Result:=(Method = 'torrent-get') or (Method = 'session-get') or
+          (Method = 'session-stats') or (Method = 'free-space');
+end;
+
+function IsBrokenConnection(Code: integer): boolean;
+begin
+  Result:=(Code = WSAECONNRESET) or (Code = WSAENOTCONN)
+          {$ifdef unix}or (Code = ESysEPIPE){$endif};
+end;
+
 function TRpc.SendRequest(req: TJSONObject; ReturnArguments: boolean;
   ATimeOut: integer): TJSONObject;
 var
@@ -888,13 +903,50 @@ var
   jp: TJSONParser;
   s: string;
   i, j, OldTimeOut, OldDataTimeOut, OldNonblockSendTimeOut, RetryCnt: integer;
-  locked, r: boolean;
+  locked, r, ReadOnlyRpc, CanRetry: boolean;
+  NewSession: string;
+
+  function Post(const Body: string): boolean;
+  var
+    Code: integer;
+    ErrorText: string;
+  begin
+    repeat
+      // HTTPMethod replaces the request headers and document with its response.
+      Http.Document.Clear;
+      Http.Document.WriteBuffer(Body[1], Length(Body));
+      Http.Headers.Clear;
+      Http.Headers.Add('Accept-Encoding: gzip');
+      Http.MimeType:='application/json';
+      if XTorrentSession <> '' then
+        Http.Headers.Add('X-Transmission-Session-Id: ' + XTorrentSession);
+      Result:=Http.HTTPMethod('POST', Url + FRpcPath);
+      if Result then exit;
+      Code:=Http.Sock.LastError;
+      ErrorText:=Http.Sock.LastErrorDesc;
+      if not (Http.Sock.SSL is TSSLNone) then
+        Http.Sock.SSL.Shutdown;
+      Http.Sock.AbortSocket;
+      if not CanRetry or not IsBrokenConnection(Code) or
+         (InterlockedCompareExchange(FDisconnecting, 0, 0) <> 0) then begin
+        if ErrorText = '' then ErrorText:='Invalid server response.';
+        if not ReadOnlyRpc then
+          ErrorText:=ErrorText + LineEnding + sUnknownOutcome;
+        Status:=ErrorText;
+        exit;
+      end;
+      // One transport retry for the entire call, including session negotiation.
+      CanRetry:=False;
+    until False;
+  end;
 begin
   AResponseError:='';
   if FRpcPath = '' then
     FRpcPath:=DefaultRpcPath;
   Status:='';
   Result:=nil;
+  ReadOnlyRpc:=IsReadOnlyRpc(req.Get('method', ''));
+  CanRetry:=ReadOnlyRpc;
   RetryCnt:=2;
   i:=0;
   repeat
@@ -906,22 +958,13 @@ begin
       OldDataTimeOut:=Http.Sock.SSL.DataTimeout;
       OldNonblockSendTimeOut:=Http.Sock.NonblockSendTimeout;
       RequestStartTime:=Now;
-      Http.Document.Clear;
-      s:=req.AsJSON;
-      Http.Document.Write(PChar(s)^, Length(s));
-      s:='';
-      Http.Headers.Clear;
-      Http.Headers.Add('Accept-Encoding: gzip');
-      Http.MimeType:='application/json';
-      if XTorrentSession <> '' then
-        Http.Headers.Add(XTorrentSession);
       if ATimeOut >= 0 then begin
         Http.Timeout:=ATimeOut;
         Http.Sock.SSL.DataTimeout:=ATimeOut;
         Http.Sock.NonblockSendTimeout:=ATimeOut;
       end;
       try
-        r:=Http.HTTPMethod('POST', Url + FRpcPath);
+        r:=Post(req.AsJSON);
       finally
         Http.Timeout:=OldTimeOut;
         Http.Sock.SSL.DataTimeout:=OldDataTimeOut;
@@ -930,21 +973,19 @@ begin
       if not r then begin
         if FMainThreadId <> GetCurrentThreadId then
           ReconnectAllowed:=True;
-        Status:=Http.Sock.LastErrorDesc;
-        if not (Http.Sock.SSL is TSSLNone) then
-          Http.Sock.SSL.Shutdown;
-        Http.Sock.AbortSocket;
         break;
       end
       else begin
         if Http.ResultCode = 409 then begin
-          XTorrentSession:='';
+          // A Transmission session challenge rejects the request before execution.
+          NewSession:='';
           for j:=0 to Http.Headers.Count - 1 do
-            if Pos('x-transmission-session-id:', AnsiLowerCase(Http.Headers[j])) > 0 then begin
-              XTorrentSession:=Http.Headers[j];
+            if SameText(Http.Headers.Names[j], 'X-Transmission-Session-Id') then begin
+              NewSession:=Trim(Http.Headers.ValueFromIndex[j]);
               break;
             end;
-          if XTorrentSession <> '' then begin
+          if (NewSession <> '') and (NewSession <> XTorrentSession) then begin
+            XTorrentSession:=NewSession;
             if i = RetryCnt then begin
               if FMainThreadId <> GetCurrentThreadId then
                 ReconnectAllowed:=True;
@@ -954,7 +995,7 @@ begin
           end;
         end;
 
-        if Http.ResultCode = 301 then begin
+        if ReadOnlyRpc and (Http.ResultCode = 301) then begin
           s:=Trim(Http.Headers.Values['Location']);
           if (s <> '') and (Copy(s, 1, 1) = '/') and (Copy(s, 1, 2) <> '//') and (i = 1) then begin
             j:=Length(s);
@@ -1403,6 +1444,7 @@ end;
 
 procedure TRpc.StopRpcThread;
 begin
+  InterlockedExchange(FDisconnecting, 1);
   if Assigned(RpcThread) then begin
     RpcThread.Terminate;
     Http.Abort;
@@ -1418,6 +1460,7 @@ end;
 procedure TRpc.Connect;
 begin
   StopRpcThread;
+  InterlockedExchange(FDisconnecting, 0);
   CurTorrentId:=0;
   XTorrentSession:='';
   RequestFullInfo:=True;

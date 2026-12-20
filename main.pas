@@ -5323,8 +5323,10 @@ begin
 
     CheckAddTorrents;
 
-    if RpcObj.Connected then
-      FReconnectTimeOut:=0
+    if RpcObj.Connected then begin
+      if FReconnectTimeOut <> -1 then
+        FReconnectTimeOut:=0;
+    end
     else
       if panReconnect.Visible then
         if Now - FReconnectWaitStart >= FReconnectTimeOut/SecsPerDay then
@@ -5592,8 +5594,10 @@ begin
       RpcObj.Http.ProxyPass:=DecodeBase64(Ini.ReadString(Sec, 'ProxyPass', ''));
     end;
   end;
-  if (FReconnectTimeOut = -1) and Ini.ReadBool(Sec, 'Autoreconnect', False) then
-        FReconnectTimeOut:=0;
+  if not Ini.ReadBool(Sec, 'Autoreconnect', False) then
+    FReconnectTimeOut:=-1
+  else if FReconnectTimeOut = -1 then
+    FReconnectTimeOut:=0;
   RpcObj.RpcPath:=Ini.ReadString(Sec, 'RpcPath', '');
   RpcObj.Url:=Format('%s://%s:%d', [RpcObj.Url, Ini.ReadString(Sec, 'Host', ''), Ini.ReadInteger(Sec, 'Port', 9091)]);
   SetRefreshInterval;
@@ -5816,16 +5820,10 @@ begin
 end;
 
 procedure TMainForm.ConnectionSettingsChanged(const ActiveConnection: string; ForceReconnect: boolean);
-var
-  Sec: string;
 begin
   UpdateConnections;
   if (FCurConn <> ActiveConnection) or ForceReconnect then begin
     DoDisconnect;
-    Sec:='Connection.' + ActiveConnection;
-    if Ini.ReadBool(Sec, 'Autoreconnect', False) then
-      FReconnectTimeOut:=0
-    else
     FReconnectTimeOut:=-1;
     FCurConn:=ActiveConnection;
     if FCurConn <> '' then
@@ -8401,15 +8399,12 @@ end;
 procedure TMainForm.DoConnectToHost(Sender: TObject);
 var
   mi: TMenuItem;
-  Sec: string;
 begin
   mi:=TMenuItem(Sender);
   if RpcObj.Connected and (FCurConn = mi.Caption) then
     exit;
   DoDisconnect;
-  Sec:='Connection.' + FCurConn;
-  if (FReconnectTimeOut = -1) and Ini.ReadBool(Sec, 'Autoreconnect', False) then
-        FReconnectTimeOut:=0;
+  FReconnectTimeOut:=-1;
   FCurConn:=mi.Caption;
   DoConnect;
 end;
