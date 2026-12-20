@@ -40,6 +40,7 @@ uses
   {$else}
   lclintf,
   {$endif windows}
+  {$ifndef LCLgtk2}DetailsPaneLayout,{$endif}
   Graphics, Dialogs, ComCtrls, Menus, ActnList, LCLVersion,
   httpsend, StdCtrls, fpjson, jsonparser, ExtCtrls, rpc, syncobjs, variants, varlist, IpResolver,
   zipper, ResTranslator, VarGrid, StrUtils, LCLProc, Grids, BaseForm, utils, AddTorrent, Types,
@@ -727,6 +728,9 @@ type
     FBigImages: TImageList;
     FDetailsWaitStart: TDateTime;
     FMainFormShown: boolean;
+{$ifndef LCLgtk2}
+    FDetailsLayout: TDetailsPaneLayout;
+{$endif}
     FRestoreFilesFocus: boolean;
     FRestoreFilesFocusDeferred: boolean;
     FFilesFocusFallback: TWinControl;
@@ -1324,6 +1328,9 @@ begin
     end;
   end;
 {$endif linux}
+{$ifdef TRANSGUI_ISOLATED_P0}
+  FHomeDir:=IncludeTrailingPathDelimiter(GetUserDir) + 'Library/Application Support/TransGUI-P0/';
+{$else}
   FHomeDir:=GetCmdSwitchValue('home');
   if FHomeDir = '' then begin
     if FileExistsUTF8(ChangeFileExt(ParamStrUTF8(0), '.ini')) then
@@ -1333,6 +1340,7 @@ begin
   end
   else
     FHomeDir:=IncludeTrailingPathDelimiter(FHomeDir);
+{$endif}
   ForceDirectoriesUTF8(FHomeDir);
   FIPCFileName:=FHomeDir + 'ipc.txt';
   FRunFileName:=FHomeDir + 'run';
@@ -1888,6 +1896,9 @@ begin
     end;
   end;
 
+{$ifndef LCLgtk2}
+  FDetailsLayout:=TDetailsPaneLayout.Create(panTop, PageInfo, MainToolBar, StatusBar, VSplitter);
+{$endif}
   if Ini.ReadInteger('MainForm', 'State', -1) = -1 then begin
     M:=Screen.PrimaryMonitor;
     if (M = nil) and (Screen.MonitorCount > 0) then
@@ -2128,6 +2139,9 @@ begin
     MakeTranslationFile;
   end;
 
+{$ifndef LCLgtk2}
+  FreeAndNil(FDetailsLayout);
+{$endif}
   DeleteFileUTF8(FRunFileName);
   FPasswords.Free;
   FResolver.Free;
@@ -2163,7 +2177,7 @@ begin
 {$ifdef LCLgtk2}
     SetInfoPaneSplitterPosition(Ini.ReadInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition));
 {$else}
-    VSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition));
+    FDetailsLayout.RestorePosition(Ini.ReadInteger('MainForm', 'VSplitter', -1));
 {$endif}
     HSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'HSplitter', HSplitter.GetSplitterPosition));
     MakeFullyVisible;
@@ -2287,14 +2301,14 @@ end;
 procedure TMainForm.acInfoPaneExecute(Sender: TObject);
 begin
   acInfoPane.Checked:=not acInfoPane.Checked;
-  PageInfo.Visible:=acInfoPane.Checked;
 {$ifdef LCLgtk2}
+  PageInfo.Visible:=acInfoPane.Checked;
   SetInfoPaneHeight(PageInfo.Height);
-{$else}
-  VSplitter.Top:=PageInfo.Top - VSplitter.Height;
-{$endif}
   VSplitter.Visible:=acInfoPane.Checked;
-  if VSplitter.Visible then
+{$else}
+  FDetailsLayout.SetOpen(acInfoPane.Checked);
+{$endif}
+  if acInfoPane.Checked then
     PageInfoChange(nil)
   else begin
     FRestoreFilesFocus:=False;
@@ -4934,7 +4948,8 @@ begin
 {$ifdef LCLgtk2}
     SetInfoPaneSplitterPosition(Ini.ReadInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition));
 {$else}
-    VSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'VSplitter', VSplitter.GetSplitterPosition));
+    if FMainFormShown and Assigned(FDetailsLayout) then
+      FDetailsLayout.RestorePosition(Ini.ReadInteger('MainForm', 'VSplitter', -1));
 {$endif}
     HSplitter.SetSplitterPosition(Ini.ReadInteger('MainForm', 'HSplitter', HSplitter.GetSplitterPosition));
   end;
