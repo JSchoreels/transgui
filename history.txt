@@ -1,3 +1,20 @@
+5.18.1 (Dec 20, 2026) - Apple silicon build by JSchoreels
+
+User facing changes
+ - Run natively on Apple silicon Macs with OpenSSL included for HTTPS. This independent build is ad hoc signed and has not been notarized by Apple.
+ - Avoid a crash when the first progress bars appear. In a local test with 845 torrents, updating the list data took 1.77 ms instead of 10.94 ms.
+ - Keep filtering and selecting torrents while the server is busy. Torrent actions stay tied to the selection you made.
+ - Switch away from an open macOS menu without leaving the menu active. The details pane stays attached when you resize the window.
+ - Recover from interrupted reads without sending commands twice. Compressed replies are checked before the list is updated.
+ - Since 5.18.0, you can also group torrents by label on supported servers. The main window has sharper high-DPI icons and better trackpad scrolling.
+
+Technical details
+ - Disable the Smaller code optimization for the Lazarus project. The list benchmark averages 31 passes with 10% of speeds changing, comparing the former sort and copy routine with incremental updates. It excludes network traffic, JSON parsing and drawing.
+ - Build the Cocoa client for ARM64 with Lazarus 4.8 and Free Pascal 3.2.4. The macOS archive includes OpenSSL 3.5.10.
+ - Serialize queued commands on the RPC worker and discard pending requests on disconnect. A command already received by Transmission can still take effect.
+ - Retry eligible interrupted reads once, validate gzip members and use the public Synapse socket timeout property.
+ - Add regression coverage for list updates, RPC handling, pane layout and Cocoa menu tracking.
+
 5.18.0 (Oct 11, 2019)
  - Enable smart linking (#1252)
  - Add basic snap package files (#1109)
