@@ -107,6 +107,30 @@ You need to have [Homebrew](https://brew.sh/) installed. Execute this command to
 
 - `brew install --cask transmission-remote-gui`
 
+#### Build a native Apple silicon executable
+
+Use an ARM64 Free Pascal compiler, Lazarus with Cocoa support and the Xcode
+Command Line Tools. The following was tested with FPC 3.2.4 and Lazarus 4.8.
+From a clean source tree, set `LAZARUS_DIR` to your Lazarus directory and run
+both builds with the same project-local Lazarus configuration so the project
+can find the `trcomp` package.
+
+```sh
+(
+  set -e
+  mkdir -p units
+  for project in trcomp.lpk transgui.lpi; do
+    "$LAZARUS_DIR/lazbuild" -B "$project" --lazarusdir="$LAZARUS_DIR" \
+      --compiler="$(command -v fpc)" --cpu=aarch64 --ws=cocoa \
+      --pcp="$PWD/units/lazarus-config"
+  done
+  file units/transgui
+)
+```
+
+Check that `file` reports `arm64`. This builds the executable only. It does
+not create an application bundle or include OpenSSL libraries for HTTPS.
+
 ## Command line parameters
 
 You can specify a path to a .torrent file or a magnet link as a command-line parameter. The program will add the specified torrent.
