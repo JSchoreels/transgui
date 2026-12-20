@@ -39,7 +39,7 @@ interface
 uses
   Classes, SysUtils, FileUtil, LResources, Forms, Controls, Graphics, Dialogs,
   StdCtrls, Spin, VarGrid, Grids, ButtonPanel, ExtCtrls, Buttons, BaseForm,
-  varlist, fpjson, StrUtils, DateUtils, LazUTF8;
+  varlist, fpjson, FileChanges, StrUtils, DateUtils, LazUTF8;
 
 resourcestring
   SSize = 'Size';
@@ -119,7 +119,7 @@ type
     FOnStateChange: TNotifyEvent;
     FFiles: TVarList;
     FTorrentId: integer;
-    FLastFileCount: integer;
+    FSnapshot: TFileSnapshot;
     FCommonPathLen: integer;
     FHasDone: boolean;
     FHasPriority: boolean;
@@ -202,6 +202,7 @@ const
 constructor TFilesTree.Create(AGrid: TVarGrid);
 begin
   inherited Create(AGrid);
+  FSnapshot:=TFileSnapshot.Create;
   FGrid:=AGrid;
   FFiles:=FGrid.Items;
   FGrid.OnCheckBoxClick:=@DoCheckBoxClick;
@@ -215,6 +216,7 @@ end;
 
 destructor TFilesTree.Destroy;
 begin
+  FSnapshot.Free;
   inherited Destroy;
 end;
 
@@ -317,18 +319,20 @@ const
 var
   i, row: integer;
   FullRefresh: boolean;
+  change: TFileChange;
   f: TJSONObject;
   s, ss, path: string;
   ff: double;
 begin
   if files = nil then begin
-    FGrid.Items.Clear;
+    Clear;
     exit;
   end;
   FHasDone:=FGrid.Columns.Count > idxFileDone;
   FHasPriority:=FHasDone and (priorities <> nil) and (wanted <> nil);
-  FullRefresh:=(FTorrentId <> ATorrentId) or (FLastFileCount <> files.Count);
-  FLastFileCount:=files.Count;
+  change:=FSnapshot.Update(ATorrentId, files, priorities, wanted);
+  if change = fcUnchanged then exit;
+  FullRefresh:=change = fcStructure;
   FTorrentId:=ATorrentId;
   FIsPlain:=FGrid.SortColumn <> idxFileName;
   FFiles.BeginUpdate;
@@ -563,7 +567,7 @@ end;
 
 procedure TFilesTree.Clear;
 begin
-  FLastFileCount:=0;
+  FSnapshot.Clear;
   FTorrentId:=0;
   FFiles.Clear;
 end;
@@ -781,6 +785,7 @@ end;
 
 procedure TFilesTree.DoOnStateChange;
 begin
+  FSnapshot.InvalidateValues;
   if Assigned(FOnStateChange) then
     FOnStateChange(Self);
 end;
