@@ -43,7 +43,7 @@ uses
   Graphics, Dialogs, ComCtrls, Menus, ActnList, LCLVersion,
   httpsend, StdCtrls, fpjson, jsonparser, ExtCtrls, rpc, syncobjs, variants, varlist, IpResolver,
   zipper, ResTranslator, VarGrid, StrUtils, LCLProc, Grids, BaseForm, utils, AddTorrent, Types,
-  LazFileUtils, LazUTF8, StringToVK, passwcon, GContnrs,lineinfo, RegExpr;
+  LazFileUtils, LazUTF8, StringToVK, passwcon, lineinfo, RegExpr, TorrentView, TorrentCommands, RpcQueue;
 
 const
   AppName = 'Transmission Remote GUI';
@@ -154,14 +154,6 @@ resourcestring
   sSetLabelsPrompt = 'This will overwrite any existing labels.' + LineEnding + 'You can set multiple labels separated by a comma or leave empty to clear labels.';
 
 type
-
-  { TMyHashMap example from hashmapdemo }
-  TMyHashMap = class(specialize TGenHashMap<Integer, Integer>)
-    function DefaultHashKey(const Key: Integer): Integer; override;
-    function DefaultKeysEqual(const A, B: Integer): Boolean; override;
-    function DefaultKeyToString(const Key: Integer): String; override;
-    function DefaultItemToString(const Item: Integer): String; override;
-  end;
 
   // for torrent folder
   FolderData = class
@@ -691,6 +683,11 @@ type
     FLastPieces: string;
     FLastPieceCount: integer;
     FLastDone: double;
+    FLastPieceStyle: Boolean;
+    FLastWindowColor, FLastHighlight, FLastShadow: TColor;
+    FPeerSnapshot, FTrackerSnapshot: string;
+    FConnectionGeneration: QWord;
+    FPropertiesIds: Variant;
     FCurConn: string;
     FPathMap: TStringList;
     FLastFilerIndex: integer;
@@ -754,6 +751,14 @@ type
     procedure ClearStatistics;
     procedure DoOpenFlagsZip(Sender: TObject; var AStream: TStream);
     procedure TorrentProps(PageNo: integer);
+    procedure QueueTorrentAction(const Ids: Variant; const AAction: string;
+      Args: TJSONObject = nil; OnDone: TRpcCallback = nil);
+    procedure MoveReady(Command: TRpcCommand);
+    procedure RemoveReady(Command: TRpcCommand);
+    procedure BlocklistReady(Command: TRpcCommand);
+    procedure MagnetReady(Command: TRpcCommand);
+    procedure PropertiesReady(Command: TRpcCommand);
+    procedure OpenReady(Command: TRpcCommand);
     procedure ShowConnOptions(NewConnection: boolean);
     procedure SaveColumns(LV: TVarGrid; const AName: string; FullInfo: boolean = True);
     procedure LoadColumns(LV: TVarGrid; const AName: string; FullInfo: boolean = True);
@@ -770,6 +775,8 @@ type
     function GetFlagsArchive: string;
     function DownloadGeoIpDatabase(AUpdate: boolean): boolean;
     procedure TorrentColumnsChanged;
+    procedure ApplyTorrentFilters;
+    procedure ReadTorrentFilter(out FilterIdx: Integer; out TrackerFilter, PathFilter, LabelFilter: string);
     function EtaToString(ETA: integer): string;
     function GetTorrentStatus(TorrentIdx: integer): string;
     function GetSeedsText(Seeds, SeedsTotal: integer): string;
@@ -785,7 +792,6 @@ type
     procedure ProcessPieces(const Pieces: string; PieceCount: integer; const Done: double);
     function ExecRemoteFile(const FileName: string; SelectFile: boolean; Userdef: boolean= false): boolean;
     function GetSelectedTorrents: variant;
-    function GetDisplayedTorrents: variant;
     procedure FillDownloadDirs(CB: TComboBox; const CurFolderParam: string);
     procedure SaveDownloadDirs(CB: TComboBox; const CurFolderParam: string);
     procedure DeleteDirs(CB: TComboBox; maxdel : Integer);
@@ -807,11 +813,11 @@ type
     procedure ReadLocalFolderWatch;
     function GetPageInfoType(pg: TTabSheet): TAdvInfoType;
     procedure DetailsUpdated;
-    function RenameTorrent(TorrentId: integer; const OldPath, NewName: string): boolean;
+    procedure RenameTorrent(TorrentId: integer; const OldPath, NewName: string);
     procedure FilesTreeStateChanged(Sender: TObject);
     procedure SetCurrentTorrent(TorrentId: integer; RestoreFilesFocus: boolean);
     function SelectTorrent(TorrentId, TimeOut: integer): integer;
-    procedure OpenCurrentTorrent(OpenFolderOnly: boolean; UserDef: boolean=false);
+    procedure OpenCurrentTorrent(OpenFolderOnly: boolean; UserDef: boolean=false; CheckExists: boolean=false);
   public
     procedure FillTorrentsList(list: TJSONArray);
     procedure FillPeersList(list: TJSONArray);
@@ -856,44 +862,6 @@ var
   {$endif windows}
 
 const
-  // Torrents list
-  idxName = 0;
-  idxSize = 1;
-  idxDone = 2;
-  idxStatus = 3;
-  idxSeeds = 4;
-  idxPeers = 5;
-  idxDownSpeed = 6;
-  idxUpSpeed = 7;
-  idxETA = 8;
-  idxRatio = 9;
-  idxDownloaded = 10;
-  idxUploaded = 11;
-  idxTracker = 12;
-  idxTrackerStatus = 13;
-  idxAddedOn = 14;
-  idxCompletedOn = 15;
-  idxLastActive = 16;
-  idxPath = 17;
-  idxPriority = 18;
-  idxSizeToDowload = 19;
-  idxTorrentId = 20;
-  idxQueuePos = 21;
-  idxSeedingTime = 22;
-  idxSizeLeft = 23;
-  idxPrivate = 24;
-  idxLabels = 25;
-
-  idxTag = -1;
-  idxSeedsTotal = -2;
-  idxLeechersTotal = -3;
-  idxStateImg = -4;
-  idxDeleted = -5;
-  idxDownSpeedHistory = -6;
-  idxUpSpeedHistory = -7;
-  idxLabelsData = -8;
-  TorrentsExtraColumns = 8;
-
   // Peers list
   idxPeerHost = 0;
   idxPeerPort = 1;
@@ -916,33 +884,6 @@ const
   idxTrackerTag = -1;
   idxTrackerID = -2;
   TrackersExtraColumns = 2;
-
-  // Filter idices
-  fltAll      = 0;
-  fltDown     = 1;
-  fltDone     = 2;
-  fltActive   = 3;
-  fltInactive = 4;
-  fltStopped  = 5;
-  fltError  = 6;
-  fltWaiting = 7;
-
-  // Status images
-  imgDown      = 9;
-  imgSeed      = 10;
-  imgDownError = 11;
-  imgSeedError = 12;
-  imgError     = 13;
-  imgDone      = 14;
-  imgStopped   = 29;
-  imgDownQueue = 16;
-  imgSeedQueue = 17;
-  imgAll       = 19;
-  imgActive    = 20;
-  imgInactive  = 15;
-  imgWaiting   = 42;
-
-  StatusFiltersCount = 8;
 
   TorrentFieldsMap: array[idxName..idxLabels] of string =
     ('', 'totalSize', '', 'status', 'peersSendingToUs,seeders',
@@ -969,29 +910,6 @@ uses
   synacode, ConnOptions, clipbrd, DateUtils, TorrProps, DaemonOptions, About,
   ToolWin, download, ColSetup, AddLink, MoveTorrent, AddTracker, lcltype,
   Options, ButtonPanel, BEncode, synautil, Math, FolderHistory;
-
-  {TMyHashMap}
-  function TMyHashMap.DefaultHashKey(const Key: Integer): Integer;
-  begin
-    Result := Key;
-    if Odd(Result) then
-      Result := Result * 3;
-    end;
-
-  function TMyHashMap.DefaultKeysEqual(const A, B: Integer): Boolean;
-  begin
-    Result := A = B;
-  end;
-
-  function TMyHashMap.DefaultKeyToString(const Key: Integer): String;
-  begin
-    WriteStr(Result, Key);
-  end;
-
-  function TMyHashMap.DefaultItemToString(const Item: Integer): String;
-  begin
-    WriteStr(Result, Item);
-  end;
 
 const
   TR_STATUS_CHECK_WAIT_1   = ( 1 shl 0 ); // Waiting in queue to check files
@@ -2223,14 +2141,16 @@ end;
 
 procedure TMainForm.acDelTrackerExecute(Sender: TObject);
 var
+  generation: QWord;
   req, args: TJSONObject;
   id, torid: integer;
 begin
+  generation:=FConnectionGeneration;
+  if (lvTrackers.Items.Count = 0) or (RpcObj.CurTorrentId = 0) then exit;
   id:=lvTrackers.Items[idxTrackerID, lvTrackers.Row];
   torid:=RpcObj.CurTorrentId;
   if MessageDlg('', Format(SRemoveTracker, [UTF8Encode(widestring(lvTrackers.Items[idxTrackersListName, lvTrackers.Row]))]), mtConfirmation, mbYesNo, 0, mbNo) <> mrYes then exit;
-  AppBusy;
-  Self.Update;
+  if generation <> FConnectionGeneration then exit;
   req:=TJSONObject.Create;
   try
     req.Add('method', 'torrent-set');
@@ -2238,18 +2158,10 @@ begin
     args.Add('ids', TJSONArray.Create([torid]));
     args.Add('trackerRemove', TJSONArray.Create([id]));
     req.Add('arguments', args);
-    args:=nil;
-    args:=RpcObj.SendRequest(req, False);
-    if args = nil then begin
-      CheckStatus(False);
-      exit;
-    end;
-    args.Free;
+    RpcObj.Enqueue(req, [rtDetails]);
   finally
     req.Free;
   end;
-  DoRefresh;
-  AppNormal;
 end;
 
 procedure TMainForm.acEditTrackerExecute(Sender: TObject);
@@ -2276,7 +2188,7 @@ end;
 
 procedure TMainForm.acForceStartTorrentExecute(Sender: TObject);
 begin
-  TorrentAction(GetSelectedTorrents, 'torrent-start-now');
+  QueueTorrentAction(GetSelectedTorrents, 'torrent-start-now');
 end;
 
 procedure TMainForm.acHideAppExecute(Sender: TObject);
@@ -2320,18 +2232,17 @@ end;
 
 procedure TMainForm.acMoveTorrentExecute(Sender: TObject);
 var
+  generation: QWord;
   ids: variant;
   i: integer;
   s: string;
   req: TJSONObject;
   aids: TJSONArray;
   args: TJSONObject;
-  ok: boolean;
-  t: TDateTime;
 begin
+  generation:=FConnectionGeneration;
   if gTorrents.Items.Count = 0 then
     exit;
-  AppBusy;
   with TMoveTorrentForm.Create(Self) do
   try
     gTorrents.Tag:=1;
@@ -2353,10 +2264,7 @@ begin
 
 
     Caption:=Caption + ' - ' + s;
-    AppNormal;
-    if ShowModal = mrOk then begin
-      Application.ProcessMessages;
-      AppBusy;
+    if (ShowModal = mrOk) and (generation = FConnectionGeneration) then begin
       req:=TJSONObject.Create;
       try
         req.Add('method', 'torrent-set-location');
@@ -2368,40 +2276,32 @@ begin
         args.Add('location', TJSONString.Create(UTF8Decode(edTorrentDir.Text)));
         args.Add('move', cbMoveData.Checked);
         req.Add('arguments', args);
-        args:=RpcObj.SendRequest(req, False);
-        args.Free;
+        RpcObj.Enqueue(req, [rtTorrents, rtDetails], @MoveReady);
       finally
         req.Free;
-      end;
-      gTorrents.Tag:=0;
-      AppNormal;
-      if args = nil then
-        CheckStatus(False)
-      else begin
-        RpcObj.FileDetailsChanged;
-        SaveDownloadDirs(edTorrentDir, 'LastMoveDir');
-        ok:=False;
-        t:=Now;
-        with gTorrents do
-          while not ok and not Application.Terminated and (Now - t < 20/SecsPerDay) do begin
-            RpcObj.RequestFullInfo:=True;
-            DoRefresh(True);
-            Sleep(200);
-            Application.ProcessMessages;
-            ok:=True;
-            for i:=0 to Items.Count - 1 do
-              if RowSelected[i] then begin
-                if VarIsEmpty(Items[idxPath, i]) or (AnsiCompareText(UTF8Encode(widestring(Items[idxPath, i])), edTorrentDir.Text) <> 0) then begin
-                  ok:=False;
-                  break;
-                end;
-              end;
-          end;
       end;
     end;
   finally
     gTorrents.Tag:=0;
+    for i:=0 to edTorrentDir.Items.Count-1 do edTorrentDir.Items.Objects[i].Free;
     Free;
+  end;
+end;
+
+procedure TMainForm.MoveReady(Command: TRpcCommand);
+var
+  dirs: TComboBox;
+  i: Integer;
+begin
+  if Command.Error <> '' then exit;
+  dirs:=TComboBox.Create(nil);
+  try
+    FillDownloadDirs(dirs, 'LastMoveDir');
+    dirs.Text:=Command.Request.Objects['arguments'].Strings['location'];
+    SaveDownloadDirs(dirs, 'LastMoveDir');
+  finally
+    for i:=0 to dirs.Items.Count-1 do dirs.Items.Objects[i].Free;
+    dirs.Free;
   end;
 end;
 
@@ -2553,24 +2453,16 @@ procedure TMainForm.acAltSpeedExecute(Sender: TObject);
 var
   req, args: TJSONObject;
 begin
-  AppBusy;
   req:=TJSONObject.Create;
   try
     req.Add('method', 'session-set');
     args:=TJSONObject.Create;
     args.Add('alt-speed-enabled', not acAltSpeed.Checked);
     req.Add('arguments', args);
-    args:=RpcObj.SendRequest(req, False);
-    if args = nil then begin
-      CheckStatus(False);
-      exit;
-    end;
-    args.Free;
+    RpcObj.Enqueue(req, [rtSession]);
   finally
     req.Free;
   end;
-  RpcObj.RequestRefresh([rtSession]);
-  AppNormal;
 end;
 
 procedure TMainForm.acBigToolbarExecute(Sender: TObject);
@@ -3055,7 +2947,11 @@ begin
           Self.Update;
 
           if OldDownloadDir <> cbDestFolder.Text then begin
-            TorrentAction(id, 'torrent-remove');
+            if not TorrentAction(id, 'torrent-remove') then begin
+              // The outer cleanup must not repeat a removal with an uncertain outcome.
+              id:=0;
+              exit;
+            end;
             id:=0;
             args:=TJSONObject.Create;
             args.Add('paused', True);
@@ -3404,6 +3300,10 @@ begin
           s:=s + TorrentFieldsMap[ID - 1];
         end;
       end;
+  if acStatusBarSizes.Checked and (Pos('totalSize', s) = 0) then begin
+    if s <> '' then s:=s + ',';
+    s:=s + 'totalSize';
+  end;
   if acLabelGrouping.Checked and (Pos('labels', s) = 0) then begin
     if s <> '' then
       s:=s + ',';
@@ -3908,27 +3808,27 @@ end;
 
 procedure TMainForm.acQMoveBottomExecute(Sender: TObject);
 begin
-  TorrentAction(GetSelectedTorrents, 'queue-move-bottom');
+  QueueTorrentAction(GetSelectedTorrents, 'queue-move-bottom');
 end;
 
 procedure TMainForm.acQMoveDownExecute(Sender: TObject);
 begin
-  TorrentAction(GetSelectedTorrents, 'queue-move-down');
+  QueueTorrentAction(GetSelectedTorrents, 'queue-move-down');
 end;
 
 procedure TMainForm.acQMoveTopExecute(Sender: TObject);
 begin
-  TorrentAction(GetSelectedTorrents, 'queue-move-top');
+  QueueTorrentAction(GetSelectedTorrents, 'queue-move-top');
 end;
 
 procedure TMainForm.acQMoveUpExecute(Sender: TObject);
 begin
-  TorrentAction(GetSelectedTorrents, 'queue-move-up');
+  QueueTorrentAction(GetSelectedTorrents, 'queue-move-up');
 end;
 
 procedure TMainForm.acReannounceTorrentExecute(Sender: TObject);
 begin
-  TorrentAction(GetSelectedTorrents, 'torrent-reannounce');
+  QueueTorrentAction(GetSelectedTorrents, 'torrent-reannounce');
 end;
 
 procedure TMainForm.acRemoveTorrentAndDataExecute(Sender: TObject);
@@ -4030,65 +3930,41 @@ end;
 
 procedure TMainForm.acSetLabelsExecute(Sender: TObject);
 var
-  ids: variant;
-  i: integer;
+  generation: QWord;
+  ids: Variant;
   input, s: string;
-  req: TJSONObject;
-  aids: TJSONArray;
-  alabels: TJSONArray;
-  slabels: TStringList;
+  labels: TJSONArray;
+  values: TStringList;
   args: TJSONObject;
+  previousTag: PtrInt;
 begin
-  if gTorrents.Items.Count = 0 then
-    exit;
+  generation:=FConnectionGeneration;
+  if gTorrents.Items.Count = 0 then exit;
+  previousTag:=gTorrents.Tag;
   gTorrents.Tag:=1;
-  gTorrents.EnsureSelectionVisible;
-  if gTorrents.SelCount = 0 then
-    gTorrents.RowSelected[gTorrents.Row]:=True;
-  ids:=GetSelectedTorrents;
-  i:=gTorrents.Items.IndexOf(idxTorrentId, ids[0]);
-  if VarIsEmpty(gTorrents.Items[idxPath, i]) then
-    exit;
-  if InputQuery(sSetLabels,
-      sSetLabelsPrompt,
-      input) then begin
-    AppBusy;
-    req := TJSONObject.Create;
-    args := TJSONObject.Create;
-    aids := TJSONArray.Create;
-    alabels := TJSONArray.Create;
-    slabels := TStringList.Create;
+  try
+    gTorrents.EnsureSelectionVisible;
+    if gTorrents.SelCount = 0 then gTorrents.RowSelected[gTorrents.Row]:=True;
+    ids:=GetSelectedTorrents;
+    if not InputQuery(sSetLabels, sSetLabelsPrompt, input) then exit;
+    if generation <> FConnectionGeneration then exit;
+    values:=TStringList.Create;
     try
-      req.Add('method', 'torrent-set');
-      for i:=VarArrayLowBound(ids, 1) to VarArrayHighBound(ids, 1) do
-            aids.Add(integer(ids[i]));
-      args.Add('ids', aids);
-      if trim(input) <> '' then begin
-        SplitRegExpr(',', input, slabels);
-        slabels.Sort;
+      if Trim(input) <> '' then begin
+        SplitRegExpr(',', input, values);
+        values.Sort;
       end;
-      for s in slabels do begin
-        alabels.Add(trim(s));
-      end;
-      args.Add('labels', alabels);
-      req.Add('arguments', args);
-      args := RpcObj.SendRequest(req, False);
-      args.Free;
+      args:=TJSONObject.Create;
+      labels:=TJSONArray.Create;
+      args.Add('labels', labels);
+      for s in values do labels.Add(Trim(s));
+      QueueTorrentAction(ids, 'torrent-set', args);
     finally
-      req.Free;
-      AppNormal;
+      values.Free;
     end;
-    if args = nil then
-      CheckStatus(False)
-    else begin
-      RpcObj.RequestFullInfo:=True;
-      DoRefresh(True);
-      Sleep(200);
-      Application.ProcessMessages;
-    end;
-
+  finally
+    gTorrents.Tag:=previousTag;
   end;
-  gTorrents.Tag:=0;
 end;
 
 procedure TMainForm.acSetupColumnsExecute(Sender: TObject);
@@ -4145,12 +4021,12 @@ end;
 
 procedure TMainForm.acStartAllTorrentsExecute(Sender: TObject);
 begin
-  TorrentAction(NULL, 'torrent-start');
+  QueueTorrentAction(NULL, 'torrent-start');
 end;
 
 procedure TMainForm.acStartTorrentExecute(Sender: TObject);
 begin
-  TorrentAction(GetSelectedTorrents, 'torrent-start');
+  QueueTorrentAction(GetSelectedTorrents, 'torrent-start');
 end;
 
 procedure TMainForm.acStatusBarExecute(Sender: TObject);
@@ -4181,17 +4057,18 @@ begin
           StatusBar.Panels[6].Text:= '';
           StatusBar.Panels[7].Text:= '';
         end;
-        Ini.WriteBool('MainForm','StatusBarSizes',acStatusBarSizes.Checked);
+  Ini.WriteBool('MainForm','StatusBarSizes',acStatusBarSizes.Checked);
+  if RpcObj.Connected then TorrentColumnsChanged;
 end;
 
 procedure TMainForm.acStopAllTorrentsExecute(Sender: TObject);
 begin
-  TorrentAction(NULL, 'torrent-stop');
+  QueueTorrentAction(NULL, 'torrent-stop');
 end;
 
 procedure TMainForm.acStopTorrentExecute(Sender: TObject);
 begin
-  TorrentAction(GetSelectedTorrents, 'torrent-stop');
+  QueueTorrentAction(GetSelectedTorrents, 'torrent-stop');
 end;
 
 procedure TMainForm.gTorrentsMouseMove(Sender: TObject; Shift: TShiftState; X,
@@ -4269,6 +4146,29 @@ begin
 end;
 
 procedure TMainForm.TorrentProps(PageNo: integer);
+var
+  req, args: TJSONObject;
+  selected: Variant;
+  id: Integer;
+begin
+  if not VarIsEmpty(FPropertiesIds) then exit;
+  selected:=GetSelectedTorrents;
+  if VarIsEmpty(selected) then exit;
+  id:=selected[VarArrayLowBound(selected,1)];
+  if id <= 0 then exit;
+  args:=TJSONObject.Create;
+  args.Add('fields', TJSONArray.Create(['downloadLimit', 'downloadLimitMode', 'downloadLimited',
+    'uploadLimit', 'uploadLimitMode', 'uploadLimited', 'name', 'maxConnectedPeers',
+    'seedRatioMode', 'seedRatioLimit', 'seedIdleLimit', 'seedIdleMode', 'trackers']));
+  req:=TorrentRequest(id, 'torrent-get', args);
+  try
+    if RpcObj.Enqueue(req, [], @PropertiesReady, PageNo) then FPropertiesIds:=selected;
+  finally
+    req.Free;
+  end;
+end;
+
+procedure TMainForm.PropertiesReady(Command: TRpcCommand);
 const
   TR_RATIOLIMIT_GLOBAL    = 0; // follow the global settings
   TR_RATIOLIMIT_SINGLE    = 1; // override the global settings, seeding until a certain ratio
@@ -4280,125 +4180,115 @@ const
 
 var
   req, args, t, tr: TJSONObject;
-  i, j, id: integer;
+  i, j: integer;
+  generation: QWord;
+  torrents: TJSONArray;
   ids, Trackers, AddT, EditT, DelT: TJSONArray;
   TorrentIds: variant;
   s: string;
   trlist, sl: TStringList;
 begin
-  gTorrentsClick(nil);
-  id:=RpcObj.CurTorrentId;
-  if id = 0 then exit;
-  TorrentIds:=GetSelectedTorrents;
-  if VarIsEmpty(TorrentIds) then exit;
-  id:=TorrentIds[VarArrayLowBound(TorrentIds, 1)];
-  if id = 0 then exit;
-  AppBusy;
+  generation:=FConnectionGeneration;
+  TorrentIds:=FPropertiesIds;
+  FPropertiesIds:=Unassigned;
+  if (Command.Error <> '') or VarIsEmpty(TorrentIds) then exit;
+  if gTorrents.Tag <> 0 then exit;
+  if not Command.Reply.Find('arguments', args) or not args.Find('torrents', torrents) then begin
+    CheckStatus(False, 'Invalid server response.');
+    exit;
+  end;
+  if torrents.Count = 0 then exit;
   trlist:=nil;
   with TTorrPropsForm.Create(Self) do
   try
-    Page.ActivePageIndex:=PageNo;
+    Page.ActivePageIndex:=Command.Context;
     gTorrents.Tag:=1;
-    gTorrents.EnsureSelectionVisible;
-    args:=RpcObj.RequestInfo(id, ['downloadLimit', 'downloadLimitMode', 'downloadLimited', 'uploadLimit', 'uploadLimitMode', 'uploadLimited',
-                                  'name', 'maxConnectedPeers', 'seedRatioMode', 'seedRatioLimit', 'seedIdleLimit', 'seedIdleMode', 'trackers']);
-    if args = nil then begin
-      CheckStatus(False);
-      exit;
-    end;
-    try
-      t:=args.Arrays['torrents'].Objects[0];
+    t:=torrents.Objects[0];
 
-      if gTorrents.SelCount > 1 then
-        s:=Format(sSeveralTorrents, [gTorrents.SelCount])
+    if (VarArrayHighBound(TorrentIds,1)+1) > 1 then
+      s:=Format(sSeveralTorrents, [(VarArrayHighBound(TorrentIds,1)+1)])
+    else
+      s:=UTF8Encode(t.Strings['name']);
+
+    txName.Caption:=txName.Caption + ' ' + s;
+    Caption:=Caption + ' - ' + s;
+    if RpcObj.RPCVersion < 5 then begin
+      // RPC versions prior to v5
+      j:=t.Integers['downloadLimitMode'];
+      cbMaxDown.Checked:=j = TR_SPEEDLIMIT_SINGLE;
+      i:=t.Integers['downloadLimit'];
+      if (i < 0) or (j = TR_SPEEDLIMIT_UNLIMITED) then
+        edMaxDown.ValueEmpty:=True
       else
-        s:=UTF8Encode(t.Strings['name']);
+        edMaxDown.Value:=i;
 
-      txName.Caption:=txName.Caption + ' ' + s;
-      Caption:=Caption + ' - ' + s;
-      if RpcObj.RPCVersion < 5 then begin
-        // RPC versions prior to v5
-        j:=t.Integers['downloadLimitMode'];
-        cbMaxDown.Checked:=j = TR_SPEEDLIMIT_SINGLE;
-        i:=t.Integers['downloadLimit'];
-        if (i < 0) or (j = TR_SPEEDLIMIT_UNLIMITED) then
-          edMaxDown.ValueEmpty:=True
-        else
-          edMaxDown.Value:=i;
+      j:=t.Integers['uploadLimitMode'];
+      cbMaxUp.Checked:=j = TR_SPEEDLIMIT_SINGLE;
+      i:=t.Integers['uploadLimit'];
+      if (i < 0) or (j = TR_SPEEDLIMIT_UNLIMITED) then
+        edMaxUp.ValueEmpty:=True
+      else
+        edMaxUp.Value:=i;
+      cbSeedRatio.Visible:=False;
+      edSeedRatio.Visible:=False;
+    end else begin
+      // RPC version 5
+      cbMaxDown.Checked:=t.Booleans['downloadLimited'];
+      i:=t.Integers['downloadLimit'];
+      if i < 0 then
+        edMaxDown.ValueEmpty:=True
+      else
+        edMaxDown.Value:=i;
 
-        j:=t.Integers['uploadLimitMode'];
-        cbMaxUp.Checked:=j = TR_SPEEDLIMIT_SINGLE;
-        i:=t.Integers['uploadLimit'];
-        if (i < 0) or (j = TR_SPEEDLIMIT_UNLIMITED) then
-          edMaxUp.ValueEmpty:=True
-        else
-          edMaxUp.Value:=i;
-        cbSeedRatio.Visible:=False;
-        edSeedRatio.Visible:=False;
-      end else begin
-        // RPC version 5
-        cbMaxDown.Checked:=t.Booleans['downloadLimited'];
-        i:=t.Integers['downloadLimit'];
-        if i < 0 then
-          edMaxDown.ValueEmpty:=True
-        else
-          edMaxDown.Value:=i;
+      cbMaxUp.Checked:=t.Booleans['uploadLimited'];
+      i:=t.Integers['uploadLimit'];
+      if i < 0 then
+        edMaxUp.ValueEmpty:=True
+      else
+        edMaxUp.Value:=i;
 
-        cbMaxUp.Checked:=t.Booleans['uploadLimited'];
-        i:=t.Integers['uploadLimit'];
-        if i < 0 then
-          edMaxUp.ValueEmpty:=True
+      case t.Integers['seedRatioMode'] of
+        TR_RATIOLIMIT_SINGLE:
+          cbSeedRatio.State:=cbChecked;
+        TR_RATIOLIMIT_UNLIMITED:
+          cbSeedRatio.State:=cbUnchecked;
         else
-          edMaxUp.Value:=i;
-
-        case t.Integers['seedRatioMode'] of
-          TR_RATIOLIMIT_SINGLE:
-            cbSeedRatio.State:=cbChecked;
-          TR_RATIOLIMIT_UNLIMITED:
-            cbSeedRatio.State:=cbUnchecked;
-          else
-            cbSeedRatio.State:=cbGrayed;
-        end;
-        edSeedRatio.Value:=t.Floats['seedRatioLimit'];
+          cbSeedRatio.State:=cbGrayed;
       end;
-
-      if RpcObj.RPCVersion >= 10 then begin
-        case t.Integers['seedIdleMode'] of
-          TR_IDLELIMIT_SINGLE:
-            cbIdleSeedLimit.State:=cbChecked;
-          TR_IDLELIMIT_UNLIMITED:
-            cbIdleSeedLimit.State:=cbUnchecked;
-          else
-            cbIdleSeedLimit.State:=cbGrayed;
-        end;
-        edIdleSeedLimit.Value:=t.Integers['seedIdleLimit'];
-        cbIdleSeedLimitClick(nil);
-
-        trlist:=TStringList.Create;
-        Trackers:=t.Arrays['trackers'];
-        for i:=0 to Trackers.Count - 1 do begin
-          tr:=Trackers[i] as TJSONObject;
-            trlist.AddObject(UTF8Decode(tr.Strings['announce']), TObject(PtrUInt(tr.Integers['id'])));
-        end;
-        edTrackers.Lines.Assign(trlist);
-      end
-      else begin
-        cbIdleSeedLimit.Visible:=False;
-        edIdleSeedLimit.Visible:=False;
-        txMinutes.Visible:=False;
-        tabAdvanced.TabVisible:=False;
-      end;
-      edPeerLimit.Value:=t.Integers['maxConnectedPeers'];
-    finally
-      args.Free;
+      edSeedRatio.Value:=t.Floats['seedRatioLimit'];
     end;
+
+    if RpcObj.RPCVersion >= 10 then begin
+      case t.Integers['seedIdleMode'] of
+        TR_IDLELIMIT_SINGLE:
+          cbIdleSeedLimit.State:=cbChecked;
+        TR_IDLELIMIT_UNLIMITED:
+          cbIdleSeedLimit.State:=cbUnchecked;
+        else
+          cbIdleSeedLimit.State:=cbGrayed;
+      end;
+      edIdleSeedLimit.Value:=t.Integers['seedIdleLimit'];
+      cbIdleSeedLimitClick(nil);
+
+      trlist:=TStringList.Create;
+      Trackers:=t.Arrays['trackers'];
+      for i:=0 to Trackers.Count - 1 do begin
+        tr:=Trackers[i] as TJSONObject;
+        trlist.AddObject(UTF8Encode(tr.Strings['announce']), TObject(PtrUInt(tr.Integers['id'])));
+      end;
+      edTrackers.Lines.Assign(trlist);
+    end
+    else begin
+      cbIdleSeedLimit.Visible:=False;
+      edIdleSeedLimit.Visible:=False;
+      txMinutes.Visible:=False;
+      tabAdvanced.TabVisible:=False;
+    end;
+    edPeerLimit.Value:=t.Integers['maxConnectedPeers'];
     cbMaxDownClick(nil);
     cbMaxUpClick(nil);
     cbSeedRatioClick(nil);
-    AppNormal;
-    if ShowModal = mrOk then begin
-      AppBusy;
-      Self.Update;
+    if (ShowModal = mrOk) and (generation = FConnectionGeneration) then begin
       req:=TJSONObject.Create;
       try
         req.Add('method', 'torrent-set');
@@ -4513,18 +4403,10 @@ begin
 
         args.Add('peer-limit', edPeerLimit.Value);
         req.Add('arguments', args);
-        args:=nil;
-        args:=RpcObj.SendRequest(req, False);
-        if args = nil then begin
-          CheckStatus(False);
-          exit;
-        end;
-        args.Free;
+        RpcObj.Enqueue(req, [rtTorrents, rtDetails]);
       finally
         req.Free;
       end;
-      DoRefresh;
-      AppNormal;
     end;
   finally
     gTorrents.Tag:=0;
@@ -4543,24 +4425,26 @@ end;
 procedure TMainForm.acUpdateBlocklistExecute(Sender: TObject);
 var
   req: TJSONObject;
-  res: TJSONObject;
 begin
-  Application.ProcessMessages;
-  AppBusy;
-  req:=TJSONObject.Create;
+  req:=TJSONObject.Create(['method','blocklist-update']);
   try
-    req.Add('method', 'blocklist-update');
-    res:=RpcObj.SendRequest(req, True, 3*60000);
-    AppNormal;
-    if res = nil then begin
-      CheckStatus(False);
-      exit;
-    end;
-    MessageDlg(Format(sBlocklistUpdateComplete, [res.Integers[('blocklist-size')]]), mtInformation, [mbOK], 0);
-    res.Free;
+    RpcObj.Enqueue(req, [rtSession], @BlocklistReady, 0, 3*60000);
   finally
     req.Free;
   end;
+end;
+
+procedure TMainForm.BlocklistReady(Command: TRpcCommand);
+var
+  args: TJSONObject;
+begin
+  if Command.Error <> '' then exit;
+  if not Command.Reply.Find('arguments', args) or (args.IndexOfName('blocklist-size') < 0) then begin
+    CheckStatus(False, 'Invalid server response.');
+    exit;
+  end;
+  MessageDlg(Format(sBlocklistUpdateComplete,
+    [args.Integers['blocklist-size']]), mtInformation, [mbOK], 0);
 end;
 
 procedure TMainForm.acUpdateGeoIPExecute(Sender: TObject);
@@ -4571,9 +4455,11 @@ end;
 
 procedure TMainForm.acVerifyTorrentExecute(Sender: TObject);
 var
+  generation: QWord;
   ids: variant;
   s: string;
 begin
+  generation:=FConnectionGeneration;
   if gTorrents.Items.Count = 0 then exit;
   gTorrents.Tag:=1;
   try
@@ -4588,7 +4474,7 @@ begin
   finally
     gTorrents.Tag:=0;
   end;
-  TorrentAction(ids, 'torrent-verify');
+  if generation = FConnectionGeneration then QueueTorrentAction(ids, 'torrent-verify');
 end;
 
 procedure TMainForm.ApplicationPropertiesEndSession(Sender: TObject);
@@ -4673,9 +4559,9 @@ procedure TMainForm.edSearchChange(Sender: TObject);
 begin
   if edSearch.Focused then
     FRestoreFilesFocus:=False;
-  DoRefresh(True);
-  if edSearch.Text=  '' then tbSearchCancel.Enabled:=false
-                    else tbSearchCancel.Enabled:=true;
+  FFilterChanged:=True;
+  ApplyTorrentFilters;
+  tbSearchCancel.Enabled:=edSearch.Text <> '';
 end;
 
 procedure TMainForm.edSearchKeyDown(Sender: TObject; var Key: Word;
@@ -4816,7 +4702,7 @@ var
   i: integer;
 begin
   if gTorrents.Tag <> 0 then exit;
-  if gTorrents.Items.Count > 0 then
+  if (gTorrents.Row >= 0) and (gTorrents.Row < gTorrents.Items.Count) then
     i:=gTorrents.Items[idxTorrentId, gTorrents.Row]
   else
     i:=0;
@@ -4840,7 +4726,10 @@ begin
     if acStatusBarSizes.Checked then StatusBarSizes;
   end;
 
-  ClearDetailsInfo(GetPageInfoType(PageInfo.ActivePage));
+  // Only the file tree has a pending state and a focus restoration guard.
+  // Never expose the previous torrent's tracker IDs to an edit or delete.
+  if PageInfo.ActivePage = tabFiles then ClearDetailsInfo(aiFiles)
+  else ClearDetailsInfo;
   lvFiles.Enabled:=False;
   FFilesFocusFallback:=Self.ActiveControl;
   FRestoreFilesFocus:=RestoreFilesFocus and (TorrentId <> 0);
@@ -4850,42 +4739,12 @@ begin
 end;
 
 procedure TMainForm.gTorrentsDblClick(Sender: TObject);
-var
-  res: TJSONObject;
-  s, n: string;
 begin
-  if gTorrents.Items.Count = 0 then
-    exit;
-  if gTorrents.Items[idxDone, gTorrents.Row] = 100.0 then begin
-    // The torrent is finished. Check if it is possible to open its file/folder
-    AppBusy;
-    try
-      res:=RpcObj.RequestInfo(gTorrents.Items[idxTorrentId, gTorrents.Row], ['downloadDir']);
-      if res = nil then begin
-        CheckStatus(False);
-        exit;
-      end;
-      try
-        if res.Arrays['torrents'].Count = 0 then
-          exit;
-        with res.Arrays['torrents'].Objects[0] do
-          n:=IncludeProperTrailingPathDelimiter(UTF8Encode(Strings['downloadDir'])) + UTF8Encode(widestring(gTorrents.Items[idxName, gTorrents.Row]));
-        s:=MapRemoteToLocal(n);
-        if s = '' then
-          s:=n;
-        if FileExistsUTF8(s) or DirectoryExistsUTF8(s) then begin
-          // File/folder exists - open it
-          OpenCurrentTorrent(False);
-          exit;
-        end;
-      finally
-        res.Free;
-      end;
-    finally
-      AppNormal;
-    end;
-  end;
-  acTorrentProps.Execute;
+  if gTorrents.Items.Count = 0 then exit;
+  if gTorrents.Items[idxDone, gTorrents.Row] = 100.0 then
+    OpenCurrentTorrent(False, False, True)
+  else
+    acTorrentProps.Execute;
 end;
 
 procedure TMainForm.gTorrentsDrawCell(Sender: TVarGrid; ACol, ARow, ADataCol: integer; AState: TGridDrawState; const R: TRect; var ADefaultDrawing: boolean);
@@ -4942,10 +4801,7 @@ end;
 
 procedure TMainForm.gTorrentsSetEditText(Sender: TObject; ACol, ARow: Integer; const Value: string);
 begin
-  if RenameTorrent(gTorrents.Items[idxTorrentId, ARow], UTF8Encode(widestring(gTorrents.Items[idxName, ARow])), Trim(Value)) then begin
-    gTorrents.Items[idxName, ARow]:=UTF8Decode(Trim(Value));
-    FFilesTree.Clear;
-  end;
+  RenameTorrent(gTorrents.Items[idxTorrentId, ARow], UTF8Encode(widestring(gTorrents.Items[idxName, ARow])), Trim(Value));
 end;
 
 procedure TMainForm.gTorrentsSortColumn(Sender: TVarGrid; var ASortCol: integer);
@@ -4984,31 +4840,9 @@ begin
 end;
 
 procedure TMainForm.lvFilesSetEditText(Sender: TObject; ACol, ARow: Integer; const Value: string);
-var
-  p: string;
-  i, lvl, len: integer;
 begin
-  p:=FFilesTree.GetFullPath(ARow, False);
-  if RenameTorrent(gTorrents.Items[idxTorrentId, gTorrents.Row], p, Trim(Value)) then begin
-    FFiles[idxFileName, ARow]:=UTF8Decode(Trim(Value));
-    if FFilesTree.IsFolder(ARow) then begin
-      // Updating path for child elements
-      len:=Length(p);
-      p:=ExtractFilePath(p) + Trim(Value);
-      lvl:=FFilesTree.RowLevel[ARow];
-      FFiles.BeginUpdate;
-      try
-        FFiles[idxFileFullPath, ARow]:=UTF8Decode(p + RemotePathDelimiter);
-        for i:=ARow + 1 to FFiles.Count - 1 do
-          if FFilesTree.RowLevel[i] > lvl then
-            FFiles[idxFileFullPath, i]:=UTF8Decode(p + Copy(UTF8Encode(widestring(FFiles[idxFileFullPath, i])), len + 1, MaxInt))
-          else
-            break;
-      finally
-        FFiles.EndUpdate;
-      end;
-    end;
-  end;
+  if FileListPending or (FFilesTree.TorrentId <> RpcObj.CurTorrentId) then exit;
+  RenameTorrent(RpcObj.CurTorrentId, FFilesTree.GetFullPath(ARow, False), Trim(Value));
 end;
 
 procedure TMainForm.lvFilterCellAttributes(Sender: TVarGrid; ACol, ARow, ADataCol: integer; AState: TGridDrawState; var CellAttribs: TCellAttributes);
@@ -5155,41 +4989,33 @@ end;
 
 procedure TMainForm.MenuItem101Click(Sender: TObject);
 var
-  req, requestArgs, args, tt: TJSONObject;
-  ids, fields, t: TJSONArray;
+  req: TJSONObject;
+begin
+  req:=TorrentRequest(GetSelectedTorrents, 'torrent-get',
+    TJSONObject.Create(['fields', TJSONArray.Create(['magnetLink'])]));
+  if req = nil then exit;
+  try
+    RpcObj.Enqueue(req, [], @MagnetReady);
+  finally
+    req.Free;
+  end;
+end;
+
+procedure TMainForm.MagnetReady(Command: TRpcCommand);
+var
+  args, tt: TJSONObject;
+  t: TJSONArray;
   i: Integer;
-  TorrentIds: Variant;
   Magnets: TStringList;
   MagnetLink: TJSONString;
 begin
-  TorrentIds:=GetSelectedTorrents;
-  if VarIsEmpty(TorrentIds) then
+  if Command.Error <> '' then exit;
+  if not Command.Reply.Find('arguments', args) then begin
+    CheckStatus(False, 'Invalid server response.');
     exit;
-  req:=TJSONObject.Create;
-  requestArgs:=nil;
-  args:=nil;
-  ids:=nil;
-  fields:=nil;
-  Magnets:=nil;
+  end;
+  Magnets:=TStringList.Create;
   try
-    requestArgs:=TJSONObject.Create;
-    Magnets:=TStringList.Create;
-    req.Add('method', 'torrent-get');
-    ids:=TJSONArray.Create;
-    for i:=VarArrayLowBound(TorrentIds, 1) to VarArrayHighBound(TorrentIds, 1) do
-      ids.Add(integer(TorrentIds[i]));
-    requestArgs.Add('ids', ids);
-    ids:=nil;
-    fields:=TJSONArray.Create(['magnetLink']);
-    requestArgs.Add('fields', fields);
-    fields:=nil;
-    req.Add('arguments', requestArgs);
-    requestArgs:=nil;
-    args:=RpcObj.SendRequest(req);
-    if args = nil then begin
-      CheckStatus(False);
-      exit;
-    end;
     if not args.Find('torrents', t) then begin
       CheckStatus(False, 'Invalid server response.');
       exit;
@@ -5210,11 +5036,6 @@ begin
     FLastClipboardLink := Magnets.Text;   // To Avoid TransGUI detect again this existing links
     Clipboard.AsText := Magnets.Text;
   finally
-    req.Free;
-    requestArgs.Free;
-    ids.Free;
-    fields.Free;
-    args.Free;
     Magnets.Free;
   end;
 end;
@@ -5363,7 +5184,7 @@ procedure TMainForm.FilterTimerTimer(Sender: TObject);
 begin
   FilterTimer.Enabled:=False;
   FFilterChanged:=True;
-  DoRefresh(True);
+  ApplyTorrentFilters;
 end;
 
 procedure TMainForm.FormClose(Sender: TObject; var CloseAction: TCloseAction);
@@ -5617,6 +5438,8 @@ end;
 
 procedure TMainForm.DoDisconnect;
 begin
+  Inc(FConnectionGeneration);
+  FPropertiesIds:=Unassigned;
   TorrentsListTimer.Enabled:=False;
   FilterTimer.Enabled:=False;
   ClearDetailsInfo;
@@ -5715,6 +5538,8 @@ begin
   else
     t:=1;
   FDetailsWaitStart:=0;
+  FPeerSnapshot:='';
+  FTrackerSnapshot:='';
   if Skip <> aiFiles then begin
     FRestoreFilesFocus:=False;
     FFilesTree.Clear;
@@ -6162,6 +5987,84 @@ begin
   end;
 end;
 
+procedure TMainForm.ReadTorrentFilter(out FilterIdx: Integer;
+  out TrackerFilter, PathFilter, LabelFilter: string);
+var
+  i, ft: Integer;
+begin
+  TrackerFilter:='';
+  PathFilter:='';
+  LabelFilter:='';
+  FilterIdx:=lvFilter.Row;
+  if (FilterIdx < 0) or (FilterIdx >= lvFilter.Items.Count) then begin
+    FilterIdx:=fltAll;
+    exit;
+  end;
+  if VarIsNull(lvFilter.Items[0, FilterIdx]) then
+    Dec(FilterIdx);
+  if FilterIdx >= StatusFiltersCount then
+    if not VarIsNull(lvFilter.Items[-1, FilterIdx]) then begin
+      ft := Integer(lvFilter.Items[-2, FilterIdx]);
+      if ft = 1 then
+        PathFilter:=UTF8Encode(widestring(lvFilter.Items[-1, FilterIdx]))
+      else
+        LabelFilter:=UTF8Encode(widestring(lvFilter.Items[-1, FilterIdx]));
+      FilterIdx:=fltAll;
+    end
+    else begin
+      TrackerFilter:=UTF8Encode(widestring(lvFilter.Items[0, FilterIdx]));
+      FilterIdx:=fltAll;
+      i:=RPos('(', TrackerFilter);
+      if i > 0 then
+        TrackerFilter:=Trim(Copy(TrackerFilter, 1, i - 1));
+    end;
+end;
+
+procedure TMainForm.ApplyTorrentFilters;
+var
+  i, sortCol, oldId: Integer;
+  FilterIdx: Integer;
+  TrackerFilter, PathFilter, LabelFilter: string;
+  mask, dirty: TRowMask;
+  change: TViewChange;
+begin
+  if (RpcObj = nil) or not RpcObj.Connected or not gTorrents.Enabled or (gTorrents.Tag <> 0) then exit;
+  ReadTorrentFilter(FilterIdx, TrackerFilter, PathFilter, LabelFilter);
+  mask:=MatchingRows(FTorrents, FilterIdx, TrackerFilter, PathFilter, LabelFilter,
+    edSearch.Text, TR_STATUS_DOWNLOAD, TR_STATUS_SEED, TR_STATUS_CHECK,
+    TR_STATUS_CHECK_WAIT, TR_STATUS_DOWNLOAD_WAIT);
+
+  oldId:=RpcObj.CurTorrentId;
+  sortCol:=gTorrents.SortColumn;
+  gTorrentsSortColumn(gTorrents, sortCol);
+  change:=vcRows;
+  gTorrents.Items.BeginUpdate;
+  try
+    change:=ProjectTorrents(FTorrents, gTorrents.Items, mask, sortCol,
+      gTorrents.SortOrder = soDescending, dirty);
+    if change in [vcRows, vcSort] then begin
+      gTorrents.Sort;
+      if gTorrents.Items.Count > 0 then begin
+        i:=gTorrents.Items.IndexOf(idxTorrentId, oldId);
+        if i >= 0 then
+          gTorrents.Row:=i
+        else if FFilterChanged or (oldId = 0) then
+          gTorrents.Row:=0;
+      end;
+    end;
+    FFilterChanged:=False;
+  finally
+    gTorrents.Items.EndUpdate(change in [vcRows, vcSort]);
+  end;
+  if change in [vcCells, vcNone] then begin
+    if FFromNow then gTorrents.Invalidate
+    else if change = vcCells then
+      for i:=0 to High(dirty) do
+        if dirty[i] then gTorrents.RefreshDataRow(i);
+  end;
+  gTorrentsClick(nil);
+end;
+
 procedure TMainForm.FillTorrentsList(list: TJSONArray);
 var
   i, j, row, crow, id, StateImg: integer;
@@ -6251,10 +6154,11 @@ var
   end;
 
 var
-  FilterIdx, OldId: integer;
+  FilterIdx: integer;
+  names: TFolderNames;
   TrackerFilter, PathFilter, LabelFilter: string;
   UpSpeed, DownSpeed: double;
-  DownCnt, SeedCnt, CompletedCnt, ActiveCnt, StoppedCnt, ErrorCnt, WaitingCnt, ft: integer;
+  DownCnt, SeedCnt, CompletedCnt, ActiveCnt, StoppedCnt, ErrorCnt, WaitingCnt: integer;
   IsActive: boolean;
   Paths, Labels: TStringList;
   v: variant;
@@ -6276,27 +6180,13 @@ begin
     ClearDetailsInfo;
     exit;
   end;
-{
-  for i:=1 to 1000 do begin
-    t:=TJSONObject.Create;
-    t.Integers['id']:=i + 10000;
-    t.Strings['name']:=Format('ZName %d', [i]);
-    t.Integers['status']:=TR_STATUS_STOPPED;
-    t.Arrays['trackerStats']:=TJSONArray.Create;
-    t.Floats['sizeWhenDone']:=0;
-    t.Floats['leftUntilDone']:=0;
-    t.Integers['rateDownload']:=0;
-    t.Integers['rateUpload']:=0;
-    list.Add(t);
-  end;
-}
   Paths:=TStringList.Create;
   Labels:=TStringList.Create;
   try
+  Paths.CaseSensitive:=True;
   Paths.Sorted:=True;
   Labels.Sorted:=True;
   Labels.CaseSensitive:=True;
-  OldId:=RpcObj.CurTorrentId;
   IsActive:=gTorrents.Enabled;
   gTorrents.Enabled:=True;
   lvFilter.Enabled:=True;
@@ -6322,25 +6212,7 @@ begin
   ErrorCnt:=0;
   WaitingCnt:=0;
 
-  FilterIdx:=lvFilter.Row;
-  if VarIsNull(lvFilter.Items[0, FilterIdx]) then
-    Dec(FilterIdx);
-  if FilterIdx >= StatusFiltersCount then
-    if not VarIsNull(lvFilter.Items[-1, FilterIdx]) then begin
-      ft := Integer(lvFilter.Items[-2, FilterIdx]);
-      if ft = 1 then
-        PathFilter:=UTF8Encode(widestring(lvFilter.Items[-1, FilterIdx]))
-      else
-        LabelFilter:=UTF8Encode(widestring(lvFilter.Items[-1, FilterIdx]));
-      FilterIdx:=fltAll;
-    end
-    else begin
-      TrackerFilter:=UTF8Encode(widestring(lvFilter.Items[0, FilterIdx]));
-      FilterIdx:=fltAll;
-      i:=RPos('(', TrackerFilter);
-      if i > 0 then
-        TrackerFilter:=Trim(Copy(TrackerFilter, 1, i - 1));
-    end;
+  ReadTorrentFilter(FilterIdx, TrackerFilter, PathFilter, LabelFilter);
 
   for i:=0 to FTorrents.Count - 1 do
     FTorrents[idxTag, i]:=0;
@@ -6389,14 +6261,6 @@ begin
           Inc(StateImg, 2);
 
     if j <> TR_STATUS_STOPPED then begin
-      s:=GetTorrentError(t, j);
-      if s <> '' then
-        if t.Strings['errorString'] <> '' then
-          StateImg:=imgError
-        else
-          if StateImg in [imgDown,imgSeed] then
-            Inc(StateImg, 2);
-
       if RpcObj.RPCVersion >= 7 then begin
         s:='';
         if t.Arrays['trackerStats'].Count > 0 then
@@ -6547,11 +6411,11 @@ begin
       FTorrents[idxTracker, row]:=UTF8Decode(s);
     end;
 
-    if FieldExists[idxPath] then
-      FTorrents[idxPath, row]:=UTF8Decode(ExcludeTrailingPathDelimiter(UTF8Encode(t.Strings['downloadDir'])))
-    else
-      if VarIsEmpty(FTorrents[idxPath, row]) then
-        RpcObj.RequestFullInfo:=True;
+    if FieldExists[idxPath] then begin
+      s:=UTF8Encode(t.Strings['downloadDir']);
+      if Length(s) > 1 then s:=ExcludeTrailingPathDelimiter(s);
+      FTorrents[idxPath, row]:=UTF8Decode(s);
+    end;
 
     if not VarIsEmpty(FTorrents[idxPath, row]) then begin
       s:=UTF8Encode(widestring(FTorrents[idxPath, row]));
@@ -6614,13 +6478,6 @@ begin
     else
       Inc(i);
 
-  gTorrents.Items.BeginUpdate;
-  try
-    for i:=0 to gTorrents.Items.Count - 1 do
-      gTorrents.Items[idxTag, i]:=0;
-
-    gTorrents.Items.Sort(idxTorrentId);
-
     for i:=0 to FTorrents.Count - 1 do begin
       IsActive:=(FTorrents[idxDownSpeed, i] <> 0) or (FTorrents[idxUpSpeed, i] <> 0);
       if IsActive then
@@ -6654,81 +6511,8 @@ begin
         if j < 0 then
           j:=FTrackers.Add(s);
         FTrackers.Objects[j]:=TObject(ptruint(FTrackers.Objects[j]) + 1);
-        if (TrackerFilter <> '') and (TrackerFilter <> s) then
-          continue;
       end;
-
-      if (PathFilter <> '') and not VarIsEmpty(FTorrents[idxPath, i]) and (UTF8Decode(PathFilter) <> FTorrents[idxPath, i]) then
-        continue;
-
-      if LabelFilter <> '' then begin
-        if VarIsEmpty(FTorrents[idxLabels, i]) or VarIsNull(FTorrents[idxLabels, i]) or
-           not AnsiContainsStr(String(FTorrents[idxLabels, i]), LabelFilter) then
-          continue;
-      end;
-
-      case FilterIdx of
-        fltActive:
-          if not IsActive then
-            continue;
-        fltInactive:
-          if (IsActive=true) or ((StateImg in [imgStopped, imgDone])=true) then // PETROV
-            continue;
-        fltDown:
-          if FTorrents[idxStatus, i] <> TR_STATUS_DOWNLOAD then
-            continue;
-        fltDone:
-          if (StateImg <> imgDone) and (FTorrents[idxStatus, i] <> TR_STATUS_SEED) then
-            continue;
-        fltStopped:
-          if not (StateImg in [imgStopped, imgDone]) then
-            continue;
-        fltError:
-          if not (StateImg in [imgDownError, imgSeedError, imgError]) then
-            continue;
-        fltWaiting:
-            if (FTorrents[idxStatus, i] <> TR_STATUS_CHECK) and (FTorrents[idxStatus, i] <> TR_STATUS_CHECK_WAIT) and (FTorrents[idxStatus, i] <> TR_STATUS_DOWNLOAD_WAIT)then
-              continue;
-      end;
-
-      if edSearch.Text <> '' then
-        if UTF8Pos(UTF8UpperCase(edSearch.Text), UTF8UpperCase(UTF8Encode(widestring(FTorrents[idxName, i])))) = 0 then
-          continue;
-
-      if not gTorrents.Items.Find(idxTorrentId, FTorrents[idxTorrentId, i], row) then
-        gTorrents.Items.InsertRow(row);
-      for j:=-TorrentsExtraColumns to FTorrents.ColCnt - 1 do
-        if (j <> idxDownSpeedHistory) and (j <> idxUpSpeedHistory) and
-           (j <> idxLabelsData) then
-          gTorrents.Items[j, row]:=FTorrents[j, i];
-      gTorrents.Items[idxTag, row]:=1;
     end;
-
-    i:=0;
-    while i < gTorrents.Items.Count do
-      if gTorrents.Items[idxTag, i] = 0 then
-        gTorrents.Items.Delete(i)
-      else
-        Inc(i);
-
-    gTorrents.Sort;
-    if gTorrents.Items.Count > 0 then begin
-      if OldId <> 0 then begin
-        i:=gTorrents.Items.IndexOf(idxTorrentId, OldId);
-        if i >= 0 then
-          gTorrents.Row:=i
-        else
-          if FFilterChanged then
-            OldId:=0;
-      end;
-      if OldId = 0 then
-        gTorrents.Row:=0;
-    end;
-    FFilterChanged:=False;
-  finally
-    gTorrents.Items.EndUpdate;
-  end;
-  gTorrentsClick(nil);
 
   crow:=-1;
   lvFilter.Items.BeginUpdate;
@@ -6748,19 +6532,18 @@ begin
       lvFilter.Items[0, j]:=NULL;
       Inc(j);
 
-      for i:=0 to Paths.Count - 1 do begin
-        s:=ExtractFileName(Paths[i]);
-        for row:=StatusFiltersCount + 1 to j - 1 do
-          if ExtractFileName(UTF8Encode(widestring(lvFilter.Items[-1, row]))) = s then begin
-            s:=Paths[i];
-            lvFilter.Items[0, row]:=UTF8Decode(Format('%s (%d)', [UTF8Encode(widestring(lvFilter.Items[-1, row])), ptruint(Paths.Objects[row - StatusFiltersCount - 1])]));
-          end;
-        lvFilter.Items[ 0, j]:=UTF8Decode(Format('%s (%d)', [s, ptruint(Paths.Objects[i])]));
-        lvFilter.Items[-1, j]:=UTF8Decode(Paths[i]);
-        lvFilter.Items[-2, j]:=1;
-        if Paths[i] = PathFilter then
-          crow:=j;
-        Inc(j);
+      names:=TFolderNames.Create(Paths);
+      try
+        for i:=0 to Paths.Count - 1 do begin
+          s:=names.DisplayName(Paths[i]);
+          lvFilter.Items[0, j]:=UTF8Decode(Format('%s (%d)', [s, ptruint(Paths.Objects[i])]));
+          lvFilter.Items[-1, j]:=UTF8Decode(Paths[i]);
+          lvFilter.Items[-2, j]:=1;
+          if Paths[i] = PathFilter then crow:=j;
+          Inc(j);
+        end;
+      finally
+        names.Free;
       end;
     end;
 
@@ -6822,11 +6605,10 @@ begin
   end;
   if crow >= 0 then
     lvFilter.Row:=crow
-  else
-    if lvFilter.Row >= StatusFiltersCount then
-      lvFilterClick(nil);
-
-  CheckStatus;
+  else if (PathFilter <> '') or (TrackerFilter <> '') or (LabelFilter <> '') then
+    lvFilter.Row:=fltAll;
+  FLastFilerIndex:=lvFilter.Row;
+  ApplyTorrentFilters;
 
   s := GetHumanSize(FCurDownSpeedLimit*1024,2,'');
   if s = '' then s := Format(SUnlimited,[]) else s := s + '/s';
@@ -6863,6 +6645,15 @@ begin
     ClearDetailsInfo;
     exit;
   end;
+  // DNS and country lookups can complete independently of the daemon reply.
+  if not (acResolveHost.Checked or acResolveCountry.Checked or acShowCountryFlag.Checked) then begin
+    s:=list.AsJSON;
+    if s = FPeerSnapshot then begin
+      DetailsUpdated;
+      exit;
+    end;
+    FPeerSnapshot:=s;
+  end else FPeerSnapshot:='';
   WasEmpty:=lvPeers.Items.Count = 0;
   lvPeers.Items.BeginUpdate;
   try
@@ -6979,11 +6770,12 @@ end;
 
 procedure TMainForm.InternalRemoveTorrent(const Msg, MsgMulti: string; RemoveLocalData: boolean);
 var
+  generation: QWord;
   args: TJSONObject;
   ids: variant;
   s: string;
-  i, j, id: integer;
 begin
+  generation:=FConnectionGeneration;
   if gTorrents.Items.Count = 0 then exit;
   gTorrents.Tag:=1;
   try
@@ -6999,31 +6791,30 @@ begin
   finally
     gTorrents.Tag:=0;
   end;
+  if generation <> FConnectionGeneration then exit;
   args:=TJSONObject.Create;
   args.Add('delete-local-data', RemoveLocalData);
 
-  if TorrentAction(ids, 'torrent-remove', args) then begin
-    with gTorrents do begin
-      BeginUpdate;
-      try
-        i:=0;
-        while i < Items.Count do begin
-          id:=Items[idxTorrentId, i];
-          for j:=0 to VarArrayHighBound(ids, 1) do
-            if id = ids[j] then begin
-              Items.Items[idxDeleted, i]:=1;
-              break;
-            end;
-          Inc(i);
-        end;
-      finally
-        EndUpdate;
-      end;
-    end;
+  QueueTorrentAction(ids, 'torrent-remove', args, @RemoveReady);
+end;
 
-    if RemoveLocalData then
-      RpcObj.RequestRefresh([rtSession]);
+procedure TMainForm.RemoveReady(Command: TRpcCommand);
+var
+  args: TJSONObject;
+  ids: TJSONArray;
+  i, row: Integer;
+begin
+  if Command.Error <> '' then exit;
+  args:=Command.Request.Objects['arguments'];
+  ids:=args.Arrays['ids'];
+  for i:=0 to ids.Count-1 do begin
+    row:=gTorrents.Items.IndexOf(idxTorrentId, ids.Integers[i]);
+    if row >= 0 then begin
+      gTorrents.Items.ItemPtrs[idxDeleted,row]^:=1;
+      gTorrents.RefreshDataRow(row);
+    end;
   end;
+  if args.Booleans['delete-local-data'] then RpcObj.RequestRefresh([rtSession]);
 end;
 
 function TMainForm.IncludeProperTrailingPathDelimiter(const s: string): string;
@@ -7318,6 +7109,15 @@ begin
   end;
   i:=gTorrents.Items[idxStatus, tidx];
   NoInfo:=(i = TR_STATUS_STOPPED) or (i = TR_STATUS_FINISHED);
+  // Active trackers display a countdown and need a clock update.
+  if NoInfo then begin
+    s:=Trackers.AsJSON;
+    if s = FTrackerSnapshot then begin
+      DetailsUpdated;
+      exit;
+    end;
+    FTrackerSnapshot:=s;
+  end else FTrackerSnapshot:='';
   WasEmpty:=lvTrackers.Items.Count = 0;
   lvTrackers.Items.BeginUpdate;
   try
@@ -7639,46 +7439,41 @@ begin
   end;
 end;
 
-function TMainForm.TorrentAction(const TorrentIds: variant; const AAction: string; args: TJSONObject): boolean;
+procedure TMainForm.QueueTorrentAction(const Ids: Variant; const AAction: string;
+  Args: TJSONObject; OnDone: TRpcCallback);
 var
   req: TJSONObject;
-  ids: TJSONArray;
-  i: integer;
 begin
-  if VarIsEmpty(TorrentIds) then
-    exit;
-  Application.ProcessMessages;
-  AppBusy;
-  req:=TJSONObject.Create;
+  req:=TorrentRequest(Ids, AAction, Args);
+  if req = nil then exit;
   try
-    req.Add('method', AAction);
-    if args = nil then
-      args:=TJSONObject.Create;
-    if not VarIsNull(TorrentIds) then begin
-      ids:=TJSONArray.Create;
-      if VarIsArray(TorrentIds) then begin
-        for i:=VarArrayLowBound(TorrentIds, 1) to VarArrayHighBound(TorrentIds, 1) do
-          ids.Add(integer(TorrentIds[i]));
-      end
-      else
-        ids.Add(integer(TorrentIds));
-      args.Add('ids', ids);
-    end;
-    req.Add('arguments', args);
-    args:=RpcObj.SendRequest(req, False, 30000);
-    Result:=args <> nil;
-    args.Free;
+    RpcObj.Enqueue(req, [rtTorrents, rtDetails], OnDone, 0, 30000);
   finally
     req.Free;
   end;
-  if not Result then
-    CheckStatus(False)
-  else begin
-    if AAction = 'torrent-remove' then
-      RpcObj.FileDetailsChanged;
-    DoRefresh(True);
+end;
+
+// Only the multi-step add workflow must finish removing the temporary torrent
+// before adding it again. Its dependent steps still consume the actual result.
+function TMainForm.TorrentAction(const TorrentIds: variant; const AAction: string; args: TJSONObject): boolean;
+var
+  req, reply: TJSONObject;
+begin
+  req:=TorrentRequest(TorrentIds, AAction, args);
+  if req = nil then exit(False);
+  AppBusy;
+  try
+    reply:=RpcObj.SendRequest(req, False, 30000);
+    Result:=reply <> nil;
+    reply.Free;
+    if Result then begin
+      if AAction = 'torrent-remove' then RpcObj.FileDetailsChanged;
+      DoRefresh(True);
+    end else CheckStatus(False);
+  finally
+    req.Free;
+    AppNormal;
   end;
-  AppNormal;
 end;
 
 function TMainForm.SetFilePriority(TorrentId: integer; const WantedFiles, UnwantedFiles: array of integer; const APriority: string): boolean;
@@ -7695,13 +7490,12 @@ function TMainForm.SetFilePriority(TorrentId: integer; const WantedFiles, Unwant
 var
   req, args: TJSONObject;
 begin
-  AppBusy;
+  if TorrentId <= 0 then exit(False);
   req:=TJSONObject.Create;
   try
     req.Add('method', 'torrent-set');
     args:=TJSONObject.Create;
-    if TorrentId <> 0 then
-      args.Add('ids', TJSONArray.Create([TorrentId]));
+    args.Add('ids', TJSONArray.Create([TorrentId]));
     if Length(WantedFiles) > 0 then begin
       args.Add('files-wanted', CreateFilesArray(WantedFiles));
       args.Add('priority-' + APriority, CreateFilesArray(WantedFiles));
@@ -7709,17 +7503,10 @@ begin
     if Length(UnwantedFiles) > 0 then
       args.Add('files-unwanted', CreateFilesArray(UnwantedFiles));
     req.Add('arguments', args);
-    args:=RpcObj.SendRequest(req, False);
-    Result:=args<> nil;
-    args.Free;
+    Result:=RpcObj.Enqueue(req, [rtDetails]);
   finally
     req.Free;
   end;
-  if not Result then
-    CheckStatus(False)
-  else
-    RpcObj.FileDetailsChanged;
-  AppNormal;
 end;
 
 function TMainForm.SetCurrentFilePriority(const APriority: string): boolean;
@@ -7737,6 +7524,7 @@ begin
     exit;
   end;
   if not lvFiles.Enabled then exit;
+  EmptyFiles:=nil;
   SetLength(Files, lvFiles.Items.Count);
   pri:=APriority;
   j:=0;
@@ -7821,19 +7609,29 @@ begin
   if gTorrents.Items.Count = 0 then exit;
   args:=TJSONObject.Create;
   args.Add('bandwidthPriority', TJSONIntegerNumber.Create(APriority));
-  TorrentAction(GetSelectedTorrents, 'torrent-set', args);
+  QueueTorrentAction(GetSelectedTorrents, 'torrent-set', args);
 end;
 
 procedure TMainForm.ProcessPieces(const Pieces: string; PieceCount: integer; const Done: double);
 const
   MaxPieces = 4000;
 var
-  i, j, k, x, xx: integer;
+  i, j, k, x, xx, lastPixel: integer;
   s: string;
   R: TRect;
   bmp: TBitmap;
   c: double;
 begin
+  if (FTorrentProgress <> nil) and (FTorrentProgress.Width = pbDownloaded.ClientWidth)
+    and (FLastPieceStyle = (RpcObj.RPCVersion >= 5)) and (FLastDone = Done)
+    and (FLastPieceCount = PieceCount) and (FLastPieces = Pieces)
+    and (FLastWindowColor = ColorToRGB(clWindow))
+    and (FLastHighlight = ColorToRGB(clHighlight))
+    and (FLastShadow = ColorToRGB(clBtnShadow)) then exit;
+  FLastWindowColor:=ColorToRGB(clWindow);
+  FLastHighlight:=ColorToRGB(clHighlight);
+  FLastShadow:=ColorToRGB(clBtnShadow);
+  FLastPieceStyle:=RpcObj.RPCVersion >= 5;
   FLastPieces:=Pieces;
   FLastPieceCount:=PieceCount;
   FLastDone:=Done;
@@ -7856,6 +7654,7 @@ begin
       bmp.Canvas.FillRect(0, 0, bmp.Width, bmp.Height);
       bmp.Canvas.Brush.Color:=clHighlight;
       x:=0;
+      lastPixel:=-1;
       s:=DecodeBase64(Pieces);
       for i:=1 to Length(s) do begin
         j:=byte(s[i]);
@@ -7864,7 +7663,10 @@ begin
             break;
           if j and $80 <> 0 then begin
             xx:=Trunc(x*c);
-            bmp.Canvas.FillRect(xx, 0, xx + 1, bmp.Height);
+            if xx <> lastPixel then begin
+              bmp.Canvas.FillRect(xx, 0, xx + 1, bmp.Height);
+              lastPixel:=xx;
+            end;
           end;
           Inc(x);
           j:=j shl 1;
@@ -8025,76 +7827,22 @@ begin
   end;
 end;
 
-function TMainForm.GetDisplayedTorrents: variant;
+procedure TMainForm.StatusBarSizes;
 var
-  i,j : integer;
-begin
-  with gTorrents do begin
-    if Items.Count = 0 then begin
-      Result:=Unassigned;
-      exit;
-    end;
-        Result:=VarArrayCreate([0, gTorrents.Items.Count - 1], varinteger);
-        j:=0;
-        for i:=0 to gTorrents.Items.Count - 1 do
-          if gTorrents.RowVisible[i] then begin
-            Result[j]:=Items[idxTorrentId, i];
-            Inc(j);
-          end;
-  end;
-end;
-
-procedure TMainform.StatusBarSizes;
-var
-  MMap: TMyHashMap;
-  ids, cidx: variant;
-  TotalSize, TotalDownloaded, TotalSizeToDownload, TorrentDownloaded, TorrentSizeToDownload: Int64;
   i: Integer;
-  a, b, c, d: Int64;
+  totals: TTorrentTotals;
 begin
-    try
-    if gTorrents.Items.Count > 0 then
-      begin
-        if gTorrents.SelCount > 0 then
-            ids := GetSelectedTorrents
-        else  ids := GetDisplayedTorrents;
-        TotalSize := 0;
-        TotalDownloaded := 0;
-        TotalSizeToDownload := 0;
-
-        MMap := TMyHashMap.Create;
-        for i:=0 to FTorrents.Count -1 do
-        begin
-          MMap[StrToInt(Ftorrents.Items[idxTorrentId, i])] := i;
-        end;
-
-        for i:=VarArrayLowBound(ids, 1) to VarArrayHighBound(ids, 1) do
-        begin
-          cidx := MMap[ids[i]];
-          TotalSize             := TotalSize + FTorrents.Items[idxSize, cidx];
-          TorrentSizeToDownload := FTorrents.Items[idxSizetoDowload, cidx];
-          TorrentDownloaded     := TorrentSizeToDownload * (FTorrents.Items[idxDone, cidx] / 100);
-          TotalSizeToDownload   := TotalSizeToDownload + TorrentSizeToDownload;
-          TotalDownloaded       := TotalDownloaded + TorrentDownloaded;
-        end;
-        MMap.Free;
-
-        StatusBar.Panels[4].Text:=Format(sTotalSize,[GetHumanSize(TotalSize, 0, '?')]);
-        StatusBar.Panels[5].Text:=Format(sTotalSizeToDownload,[GetHumanSize(TotalSizeToDownload, 0, '?')]);
-        StatusBar.Panels[6].Text:=Format(sTotalDownloaded,[GetHumanSize(TotalDownloaded, 0, '?')]);
-        StatusBar.Panels[7].Text:=Format(sTotalRemain,[GetHumanSize(TotalSizeToDownload - TotalDownloaded, 0, '?')]);
-    end
-    else
-    begin
-      StatusBar.Panels[4].Text:=Format(sTotalSize,[GetHumanSize(0, 0, '?')]);
-      StatusBar.Panels[5].Text:=Format(sTotalSizeToDownload,[GetHumanSize(0, 0, '?')]);
-      StatusBar.Panels[6].Text:=Format(sTotalDownloaded,[GetHumanSize(0, 0, '?')]);
-      StatusBar.Panels[7].Text:=Format(sTotalRemain,[GetHumanSize(0, 0, '?')]);
-    end;
-    except
-        gTorrents.Refresh;
-    end;
-
+  totals:=Default(TTorrentTotals);
+  for i:=0 to gTorrents.Items.Count-1 do begin
+    if gTorrents.SelCount > 0 then begin
+      if not gTorrents.RowSelected[i] then continue;
+    end else if not gTorrents.RowVisible[i] then continue;
+    AddTorrentSizes(totals, gTorrents.Items, i);
+  end;
+  StatusBar.Panels[4].Text:=Format(sTotalSize,[GetHumanSize(totals.Size, 0, '?')]);
+  StatusBar.Panels[5].Text:=Format(sTotalSizeToDownload,[GetHumanSize(totals.Wanted, 0, '?')]);
+  StatusBar.Panels[6].Text:=Format(sTotalDownloaded,[GetHumanSize(totals.Done, 0, '?')]);
+  StatusBar.Panels[7].Text:=Format(sTotalRemain,[GetHumanSize(totals.Remaining, 0, '?')]);
 end;
 
 procedure TMainForm.FillDownloadDirs(CB: TComboBox; const CurFolderParam: string);
@@ -8302,10 +8050,12 @@ end;
 
 procedure TMainForm.AddTracker(EditMode: boolean);
 var
+  generation: QWord;
   req, args: TJSONObject;
   id, torid: integer;
 begin
-  AppBusy;
+  generation:=FConnectionGeneration;
+  if (RpcObj.CurTorrentId = 0) or (EditMode and (lvTrackers.Items.Count = 0)) then exit;
   with TAddTrackerForm.Create(Self) do
   try
     id:=0;
@@ -8315,10 +8065,7 @@ begin
       edTracker.Text:=UTF8Encode(widestring(lvTrackers.Items[idxTrackersListName, lvTrackers.Row]));
       id:=lvTrackers.Items[idxTrackerID, lvTrackers.Row];
     end;
-    AppNormal;
-    if ShowModal = mrOk then begin
-      AppBusy;
-      Self.Update;
+    if (ShowModal = mrOk) and (generation = FConnectionGeneration) then begin
       req:=TJSONObject.Create;
       try
         req.Add('method', 'torrent-set');
@@ -8329,18 +8076,10 @@ begin
         else
           args.Add('trackerAdd', TJSONArray.Create([UTF8Encode(edTracker.Text)])); //fix bag
         req.Add('arguments', args);
-        args:=nil;
-        args:=RpcObj.SendRequest(req, False);
-        if args = nil then begin
-          CheckStatus(False);
-          exit;
-        end;
-        args.Free;
+        RpcObj.Enqueue(req, [rtDetails]);
       finally
         req.Free;
       end;
-      DoRefresh;
-      AppNormal;
     end;
   finally
     Free;
@@ -8413,7 +8152,6 @@ procedure TMainForm.SetSpeedLimit(const Dir: string; Speed: integer);
 var
   req, args: TJSONObject;
 begin
-  AppBusy;
   req:=TJSONObject.Create;
   try
     req.Add('method', 'session-set');
@@ -8423,17 +8161,10 @@ begin
       args.Add(Format('speed-limit-%s', [Dir]), Speed);
     args.Add('alt-speed-enabled', False);
     req.Add('arguments', args);
-    args:=RpcObj.SendRequest(req, False);
-    if args = nil then begin
-      CheckStatus(False);
-      exit;
-    end;
-    args.Free;
+    RpcObj.Enqueue(req, [rtSession]);
   finally
     req.Free;
   end;
-  RpcObj.RequestRefresh([rtSession]);
-  AppNormal;
 end;
 
 function TMainForm.FixSeparators(const p: string): string;
@@ -8669,19 +8400,16 @@ begin
   PageInfo.ActivePage.Tag:=0;
 end;
 
-function TMainForm.RenameTorrent(TorrentId: integer; const OldPath, NewName: string): boolean;
+procedure TMainForm.RenameTorrent(TorrentId: integer; const OldPath, NewName: string);
 var
   args: TJSONObject;
 begin
-  Result:=False;
-  if ExtractFileName(OldPath) = NewName then
+  if (TorrentId = 0) or (ExtractFileName(OldPath) = NewName) then
     exit;
   args:=TJSONObject.Create;
   args.Add('path', UTF8Decode(OldPath));
   args.Add('name', UTF8Decode(NewName));
-  Result:=TorrentAction(TorrentId, 'torrent-rename-path', args);
-  if Result then
-    RpcObj.FileDetailsChanged;
+  QueueTorrentAction(TorrentId, 'torrent-rename-path', args);
 end;
 
 procedure TMainForm.FilesTreeStateChanged(Sender: TObject);
@@ -8727,49 +8455,64 @@ begin
   end;
 end;
 
-procedure TMainForm.OpenCurrentTorrent(OpenFolderOnly: boolean; UserDef: boolean);
+procedure TMainForm.OpenCurrentTorrent(OpenFolderOnly, UserDef, CheckExists: boolean);
 var
-  res: TJSONObject;
-  p, s: string;
-  sel: boolean;
-  files: TJSONArray;
+  req, args: TJSONObject;
+  flags: Integer;
 begin
-  if gTorrents.Items.Count = 0 then
-    exit;
-  Application.ProcessMessages;
-  AppBusy;
+  if (gTorrents.Row < 0) or (gTorrents.Row >= gTorrents.Items.Count) then exit;
+  flags:=Ord(OpenFolderOnly) + 2 * Ord(UserDef) + 4 * Ord(CheckExists);
+  req:=TJSONObject.Create;
   try
-    sel:=False;
-    gTorrents.RemoveSelection;
-    res:=RpcObj.RequestInfo(gTorrents.Items[idxTorrentId, gTorrents.Row], ['files', 'downloadDir']);
-    if res = nil then
-      CheckStatus(False)
-    else
-      try
-        with res.Arrays['torrents'].Objects[0] do begin
-          files:=Arrays['files'];
-          if files.Count = 0 then exit;
-          if files.Count = 1 then begin
-            p:=UTF8Encode((files[0] as TJSONObject).Strings['name']);
-            sel:=OpenFolderOnly;
-          end
-          else begin
-            //sel:=OpenFolderOnly; // bag? missed?
-            s:=GetFilesCommonPath(files);
-            repeat
-              p:=s;
-              s:=ExtractFilePath(p);
-            until (s = '') or (s = p);
-          end;
-          p:=IncludeTrailingPathDelimiter(UTF8Encode(Strings['downloadDir'])) + p;
-        end;
-      finally
-        res.Free;
-      end;
-    ExecRemoteFile(p, sel, Userdef);
+    req.Add('method','torrent-get');
+    args:=TJSONObject.Create;
+    req.Add('arguments',args);
+    args.Add('ids',TJSONArray.Create([Integer(gTorrents.Items[idxTorrentId,gTorrents.Row])]));
+    args.Add('fields',TJSONArray.Create(['id','downloadDir','name','files']));
+    RpcObj.Enqueue(req, [], @OpenReady, flags);
   finally
-    AppNormal;
+    req.Free;
   end;
+end;
+
+procedure TMainForm.OpenReady(Command: TRpcCommand);
+var
+  torrents, files: TJSONArray;
+  t: TJSONObject;
+  path, parentPath, root, mapped: string;
+begin
+  if Command.Error <> '' then exit;
+  if not Command.Reply.Find('arguments', t) or not t.Find('torrents', torrents) then begin
+    CheckStatus(False, 'Invalid server response.');
+    exit;
+  end;
+  if torrents.Count = 0 then exit;
+  if not (torrents[0] is TJSONObject) then begin
+    CheckStatus(False, 'Invalid server response.');
+    exit;
+  end;
+  t:=torrents.Objects[0];
+  if (t.Get('id', 0) <> RpcObj.CurTorrentId) or (RpcObj.CurTorrentId = 0) then exit;
+  root:=IncludeProperTrailingPathDelimiter(UTF8Encode(t.Strings['downloadDir']));
+  path:=root + UTF8Encode(t.Strings['name']);
+  if (Command.Context and 4) <> 0 then begin
+    mapped:=MapRemoteToLocal(path);
+    if mapped = '' then mapped:=path;
+    if not (FileExistsUTF8(mapped) or DirectoryExistsUTF8(mapped)) then begin
+      acTorrentProps.Execute;
+      exit;
+    end;
+  end;
+  if not t.Find('files', files) or (files.Count = 0) then exit;
+  if files.Count = 1 then path:=UTF8Encode(files.Objects[0].Strings['name'])
+  else begin
+    parentPath:=GetFilesCommonPath(files);
+    repeat
+      path:=parentPath;
+      parentPath:=ExtractFilePath(path);
+    until (parentPath = '') or (parentPath = path);
+  end;
+  ExecRemoteFile(root + path, (files.Count = 1) and ((Command.Context and 1) <> 0), (Command.Context and 2) <> 0);
 end;
 
 procedure myDumpAddr(Addr: Pointer;var f:system.text);

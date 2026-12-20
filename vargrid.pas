@@ -161,6 +161,7 @@ type
     procedure RemoveSelection;
     procedure SelectAll;
     procedure Sort; reintroduce;
+    procedure RefreshDataRow(Index: Integer);
     function ColToDataCol(ACol: integer): integer;
     function DataColToCol(ADataCol: integer): integer;
     procedure EnsureSelectionVisible;
@@ -1334,6 +1335,13 @@ var
 begin
   for i:=0 to FItems.Count - 1 do
     RowSelected[i]:=True;
+end;
+
+procedure TVarGrid.RefreshDataRow(Index: integer);
+begin
+  if (Index + FixedRows >= GCache.VisibleGrid.Top) and
+     (Index + FixedRows <= GCache.VisibleGrid.Bottom) then
+    InvalidateRow(Index + FixedRows);
 end;
 
 procedure TVarGrid.Sort;

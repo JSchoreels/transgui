@@ -73,12 +73,13 @@ type
     destructor Destroy; override;
     procedure Clear; override;
     procedure Delete(Index: Integer);
+    function CompareRows(v1, v2: PVariant; ACol: Integer; Descending: Boolean): Integer;
     procedure Sort(ACol: integer; Descending: boolean = False); reintroduce;
     function IndexOf(ACol: integer; const Value: variant): integer;
     function SortedIndexOf(ACol: integer; const Value: variant): integer;
     function Find(ACol: integer; const Value: variant; var Index: Integer): Boolean;
     procedure BeginUpdate;
-    procedure EndUpdate;
+    procedure EndUpdate(ANotify: Boolean = True);
     procedure InsertRow(ARow: integer);
     function IsUpdating: boolean;
     function GetRowItem(ARow: PVariant; ACol: integer): variant;
@@ -321,7 +322,7 @@ begin
   else
     case VarType(v1) of
     varInteger,varsmallint,varshortint,varbyte,varword,varlongword,varint64,varqword:
-      Result:=Int64(v1) - Int64(v2);
+      Result:=CompareValue(Int64(v1), Int64(v2));
     varDouble,varSingle,varDate:
       Result:=Sign(double(v1) - double(v2));
     else
@@ -332,42 +333,37 @@ end;
 var
   _SortColumn: integer;
   _SortDesc: boolean;
-  _IntCols: integer;
   _List: TVarList;
 
-function CompareItems(Item1, Item2: Pointer): Integer;
+function TVarList.CompareRows(v1, v2: PVariant; ACol: Integer; Descending: Boolean): Integer;
 var
-  v1, v2: PVariant;
-  i: integer;
+  i, offset: Integer;
 begin
-  if Item1 = Item2 then begin
-    Result:=0;
-    exit;
+  if v1 = v2 then exit(0);
+  if Assigned(OnCompareVarRows) then begin
+    Result:=OnCompareVarRows(Self, v1, v2, Descending);
+    if Result <> 0 then exit;
   end;
-  v1:=Item1;
-  v2:=Item2;
-  if Assigned(_List.OnCompareVarRows) then
-    Result:=_List.OnCompareVarRows(_List, v1, v2, _SortDesc)
-  else
-    Result:=0;
-  if Result = 0 then begin
-    Result:=CompareVariants(v1[_SortColumn], v2[_SortColumn]);
-    i:=_IntCols;
-    while (Result = 0) and (i < _List.ColCnt + _IntCols) do begin
-      if i <> _SortColumn then
-        Result:=CompareVariants(v1[i], v2[i]);
-      Inc(i);
-    end;
-    if _SortDesc then
-      Result:=-Result;
+  offset:=IntCols;
+  Inc(ACol, offset);
+  Result:=CompareVariants(v1[ACol], v2[ACol]);
+  i:=offset;
+  while (Result = 0) and (i < ColCnt + offset) do begin
+    if i <> ACol then Result:=CompareVariants(v1[i], v2[i]);
+    Inc(i);
   end;
+  if Descending then Result:=-Result;
+end;
+
+function CompareItems(Item1, Item2: Pointer): Integer;
+begin
+  Result:=_List.CompareRows(Item1, Item2, _SortColumn, _SortDesc);
 end;
 
 procedure TVarList.Sort(ACol: integer; Descending: boolean);
 begin
-  _SortColumn:=ACol + IntCols;
+  _SortColumn:=ACol;
   _SortDesc:=Descending;
-  _IntCols:=IntCols;
   _List:=Self;
   inherited Sort(@CompareItems);
   DoDataChanged;
@@ -422,10 +418,10 @@ begin
   Inc(FUpdateLockCnt);
 end;
 
-procedure TVarList.EndUpdate;
+procedure TVarList.EndUpdate(ANotify: Boolean);
 begin
   Dec(FUpdateLockCnt);
-  if FUpdateLockCnt = 0 then
+  if ANotify and (FUpdateLockCnt = 0) then
     DoDataChanged;
 end;
 

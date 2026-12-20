@@ -36,7 +36,7 @@ interface
 
 uses
   Classes, SysUtils, Forms, httpsend, syncobjs, fpjson, jsonparser, ssl_openssl,
-  Math;
+  Math, RpcQueue;
 
 resourcestring
   sTransmissionAt = 'Transmission%s at %s:%s';
@@ -46,8 +46,6 @@ const
 
 type
   TAdvInfoType = (aiNone, aiGeneral, aiFiles, aiPeers, aiTrackers, aiStats);
-  TRefreshTypes = (rtTorrents, rtDetails, rtSession);
-  TRefreshType = set of TRefreshTypes;
 
   TRpc = class;
 
@@ -95,6 +93,9 @@ type
     procedure NotifyCheckStatus;
     procedure CheckStatusHandler(Data: PtrInt);
     function IsTerminated: boolean;
+    function DetailsCurrent: Boolean;
+    procedure RunCommand(Command: TRpcCommand);
+    procedure CommandReady(Data: PtrInt);
   protected
     procedure Execute; override;
   public
@@ -107,6 +108,8 @@ type
 
   TRpc = class
   private
+    FQueue: TRpcQueue;
+    FWake: TEvent;
     FLock: TCriticalSection;
     FStatus: string;
     FInfoStatus: string;
@@ -120,6 +123,8 @@ type
     FFilePayloadGeneration: cardinal;
     FRefreshNow: TRefreshType;
 
+    function ExecuteRequest(req: TJSONObject; ReturnArguments: Boolean;
+      ATimeout: Integer; out AResponseError, ARequestError: string): TJSONObject;
     function BeginRefresh(ARefresh: TRefreshTypes): cardinal;
     procedure BeginDetailsRequest(out AGeneration, AFileGeneration,
       ATorrentId: cardinal; out AAdvInfo: TAdvInfoType);
@@ -158,6 +163,8 @@ type
     procedure Lock;
     procedure Unlock;
 
+    function Enqueue(req: TJSONObject; Refresh: TRefreshType;
+      OnDone: TRpcCallback = nil; Context: Integer = 0; Timeout: Integer = -1): Boolean;
     procedure Connect;
     procedure Disconnect;
     procedure FileDetailsChanged;
@@ -240,31 +247,114 @@ begin
   end;
 end;
 
-function TranslateTableToObjects(reply: TJSONObject) : TJSONObject;
+function TranslateTableToObjects(reply: TJSONObject): TJSONObject;
 var
-  array_tor, fields, out_torrents : TJSONArray;
-  object_tor : TJSONObject;
-  i, j : integer;
+  rows, fields, row, torrents: TJSONArray;
+  torrent: TJSONObject;
+  i, j: Integer;
 begin
-  fields:=reply.Arrays['torrents'].Arrays[0];
-  out_torrents:=TJSONArray.Create;
-  for i:=1 to reply.Arrays['torrents'].Count - 1 do
-  begin
-    array_tor:=reply.Arrays['torrents'].Arrays[i];
-    object_tor:=TJSONObject.Create;
-    for j:=0 to fields.Count - 1 do
-      object_tor.Add(fields.Items[j].AsString, array_tor.Items[j].Clone);
-
-    out_torrents.Add(object_tor);
+  if reply = nil then exit(nil);
+  try
+    rows:=reply.Arrays['torrents'];
+    fields:=rows.Arrays[0];
+    torrents:=TJSONArray.Create;
+    try
+      for i:=1 to rows.Count-1 do begin
+        row:=rows.Arrays[i];
+        if row.Count <> fields.Count then raise Exception.Create('Invalid torrent table row.');
+        torrent:=TJSONObject.Create;
+        torrents.Add(torrent);
+        // Transfer each JSON value instead of cloning its whole subtree.
+        for j:=fields.Count-1 downto 0 do
+          torrent.Add(fields.Strings[j], row.Extract(j));
+      end;
+      Result:=TJSONObject.Create(['torrents',torrents]);
+      torrents:=nil;
+    finally
+      torrents.Free;
+    end;
+  finally
+    reply.Free;
   end;
-  Result:=TJSONObject.Create(['torrents', out_torrents]);
-  reply.Free;
 end;
 
 { TRpcThread }
 
+function TRpc.Enqueue(req: TJSONObject; Refresh: TRefreshType;
+  OnDone: TRpcCallback; Context: Integer; Timeout: Integer): Boolean;
+var
+  method: string;
+begin
+  if not Connected then exit(False);
+  // Capture the payload before the user can change selection or close a dialog.
+  method:=req.Strings['method'];
+  Result:=FQueue.Submit(TRpcCommand.Create(req.Clone as TJSONObject,
+    OnDone, Refresh, Context, Timeout));
+  if Result then begin
+    // Reject a file response already in flight before it can undo a local edit.
+    if (method = 'torrent-set-location') or (method = 'torrent-rename-path') or
+       (method = 'torrent-remove') or
+       ((method = 'torrent-set') and (rtDetails in Refresh)) then
+      FileDetailsChanged;
+    FWake.SetEvent;
+  end;
+end;
+
+procedure TRpcThread.RunCommand(Command: TRpcCommand);
+var
+  ready: Boolean;
+  responseError: string;
+begin
+  try
+    try
+      Command.Reply:=FRpc.ExecuteRequest(Command.Request, False, Command.Timeout,
+        responseError, Command.Error);
+      if responseError <> '' then Command.Error:=responseError;
+      if (Command.Reply = nil) and (Command.Error = '') then
+        Command.Error:='Invalid server response.';
+    except
+      on E: Exception do Command.Error:=E.Message;
+    end;
+    if Terminated then exit;
+    FRpc.RequestRefresh(Command.Refresh);
+    if not Assigned(Command.Callback) and (Command.Error = '') then exit;
+    ready:=FRpc.FQueue.Finish(Command);
+    Command:=nil;
+    if ready then Application.QueueAsyncCall(@CommandReady, 0);
+  finally
+    Command.Free;
+  end;
+end;
+
+procedure TRpcThread.CommandReady(Data: PtrInt);
+var
+  command: TRpcCommand;
+begin
+  if Terminated or (csDestroying in MainForm.ComponentState) then exit;
+  command:=FRpc.FQueue.Receive;
+  if command = nil then exit;
+  try
+    if Assigned(command.Callback) then command.Callback(command);
+    if command.Error <> '' then MainForm.CheckStatus(False, command.Error);
+  finally
+    command.Free;
+  end;
+end;
+
+function TRpcThread.DetailsCurrent: Boolean;
+begin
+  FRpc.Lock;
+  try
+    Result:=not Terminated and (FDetailsTorrentId = FRpc.CurTorrentId)
+      and (FDetailsAdvInfo = FRpc.AdvInfo);
+  finally
+    FRpc.Unlock;
+  end;
+end;
+
 procedure TRpcThread.Execute;
 var
+  command: TRpcCommand;
   t, tt: TDateTime;
   i: integer;
   generation: cardinal;
@@ -288,7 +378,12 @@ begin
         tt:=Now;
       end;
 
-      if Status = '' then
+      if Status = '' then begin
+        command:=FRpc.FQueue.Take;
+        if command <> nil then begin
+          RunCommand(command);
+          continue;
+        end;
         if FRpc.RefreshPending(rtTorrents) then begin
           generation:=FRpc.BeginRefresh(rtTorrents);
           GetTorrents;
@@ -328,13 +423,14 @@ begin
               FRpc.FinishRefresh(rtSession, generation);
             end;
 
+      end;
       if Status <> '' then begin
         NotifyCheckStatus;
-        Sleep(100);
+        FRpc.FWake.WaitFor(100);
       end;
 
       if not FRpc.RefreshPending then
-        Sleep(50);
+        FRpc.FWake.WaitFor(50);
     end;
   except
     Status:=Exception(ExceptObject).Message;
@@ -371,11 +467,13 @@ end;
 
 procedure TRpcThread.DoFillTorrentsList;
 begin
+  if Terminated then exit;
   MainForm.FillTorrentsList(ResultData as TJSONArray);
 end;
 
 procedure TRpcThread.DoFillPeersList;
 begin
+  if not DetailsCurrent then exit;
   MainForm.FillPeersList(ResultData as TJSONArray);
 end;
 
@@ -402,17 +500,19 @@ end;
 
 procedure TRpcThread.DoFillInfo;
 begin
+  if not DetailsCurrent then exit;
   MainForm.FillGeneralInfo(ResultData as TJSONObject);
 end;
 
 procedure TRpcThread.DoFillTrackersList;
 begin
+  if not DetailsCurrent then exit;
   MainForm.FillTrackersList(ResultData as TJSONObject);
 end;
 
 procedure TRpcThread.DoFillStats;
 begin
-  if Terminated or (csDestroying in MainForm.ComponentState) then
+  if not DetailsCurrent or (csDestroying in MainForm.ComponentState) then
     exit;
   if ResultData = nil then
     StatsValid:=MainForm.FillStatistics(nil)
@@ -422,6 +522,7 @@ end;
 
 procedure TRpcThread.DoFillSessionInfo;
 begin
+  if Terminated then exit;
   MainForm.FillSessionInfo(ResultData as TJSONObject);
 end;
 
@@ -531,14 +632,9 @@ begin
           sl.Delete(i);
     end;
 
-    i:=sl.IndexOf('downloadDir');
-    if FRpc.RequestFullInfo then begin
-      if i < 0 then
-        sl.Add('downloadDir');
-    end
-    else
-      if i >= 0 then
-        sl.Delete(i);
+    // A daemon-side move keeps the same torrent ID.
+    if (FRpc.RPCVersion >= 4) and (sl.IndexOf('downloadDir') < 0) then
+      sl.Add('downloadDir');
 
     SetLength(ExtraFields, sl.Count);
     for i:=0 to sl.Count - 1 do
@@ -820,6 +916,8 @@ begin
   inherited;
   FMainThreadId:=GetCurrentThreadId;
   FLock:=TCriticalSection.Create;
+  FQueue:=TRpcQueue.Create;
+  FWake:=TEvent.Create(nil, False, False, '');
   HttpLock:=TCriticalSection.Create;
   FRefreshNow:=[];
   CreateHttp;
@@ -829,6 +927,8 @@ destructor TRpc.Destroy;
 begin
   Disconnect;
   Http.Free;
+  FWake.Free;
+  FQueue.Free;
   HttpLock.Free;
   FLock.Free;
   inherited Destroy;
@@ -851,6 +951,17 @@ end;
 
 function TRpc.SendRequest(req: TJSONObject; ReturnArguments: boolean;
   ATimeOut: integer; out AResponseError: string): TJSONObject;
+
+var
+  requestError: string;
+begin
+  Result:=ExecuteRequest(req, ReturnArguments, ATimeOut, AResponseError, requestError);
+  Status:=requestError;
+end;
+
+// Commands report their own errors without overwriting the polling status.
+function TRpc.ExecuteRequest(req: TJSONObject; ReturnArguments: Boolean;
+  ATimeOut: Integer; out AResponseError, ARequestError: string): TJSONObject;
 
   procedure StripHtmlTags(var AText: string);
   var
@@ -893,7 +1004,7 @@ begin
   AResponseError:='';
   if FRpcPath = '' then
     FRpcPath:=DefaultRpcPath;
-  Status:='';
+  ARequestError:='';
   Result:=nil;
   RetryCnt:=2;
   i:=0;
@@ -930,7 +1041,7 @@ begin
       if not r then begin
         if FMainThreadId <> GetCurrentThreadId then
           ReconnectAllowed:=True;
-        Status:=Http.Sock.LastErrorDesc;
+        ARequestError:=Http.Sock.LastErrorDesc;
         if not (Http.Sock.SSL is TSSLNone) then
           Http.Sock.SSL.Shutdown;
         Http.Sock.AbortSocket;
@@ -948,7 +1059,7 @@ begin
             if i = RetryCnt then begin
               if FMainThreadId <> GetCurrentThreadId then
                 ReconnectAllowed:=True;
-              Status:='Session ID error.';
+              ARequestError:='Session ID error.';
             end;
             continue;
           end;
@@ -1001,7 +1112,7 @@ begin
               else
                 s:=Format('HTTP error: %d', [Http.ResultCode]);
           end;
-          Status:=s;
+          ARequestError:=s;
           break;
         end;
         Http.Document.Position:=0;
@@ -1015,9 +1126,9 @@ begin
               HTTP document buffer; the parser has read all response data it
               needs. }
             Http.Document.Clear;
+            RequestStartTime:=0;
             HttpLock.Leave;
             locked:=False;
-            RequestStartTime:=0;
             obj:=jp.Parse;
             { Surface delayed floating-point errors from JSON number parsing
               while they can still be reported as an RPC error. }
@@ -1050,7 +1161,7 @@ begin
             if AnsiCompareText(s, 'success') <> 0 then begin
               if Trim(s) = '' then
                 s:='Unknown error.';
-              Status:=s;
+              ARequestError:=s;
             end
             else begin
               if ReturnArguments then begin
@@ -1082,9 +1193,10 @@ begin
         end;
       end;
     finally
-      RequestStartTime:=0;
-      if locked then
+      if locked then begin
+        RequestStartTime:=0;
         HttpLock.Leave;
+      end;
     end;
   until i >= RetryCnt;
 end;
@@ -1380,6 +1492,7 @@ begin
   finally
     Unlock;
   end;
+  if (ARefresh <> []) and (GetCurrentThreadID = FMainThreadID) then FWake.SetEvent;
 end;
 
 procedure TRpc.SetAdvancedInfo(AAdvInfo: TAdvInfoType; ARefresh: boolean);
@@ -1394,6 +1507,7 @@ begin
   finally
     Unlock;
   end;
+  if ARefresh then FWake.SetEvent;
 end;
 
 procedure TRpc.Unlock;
@@ -1403,8 +1517,10 @@ end;
 
 procedure TRpc.StopRpcThread;
 begin
+  FQueue.Stop;
   if Assigned(RpcThread) then begin
     RpcThread.Terminate;
+    FWake.SetEvent;
     Http.Abort;
     RpcThread.WaitFor;
     if not (Http.Sock.SSL is TSSLNone) then
@@ -1423,6 +1539,7 @@ begin
   RequestFullInfo:=True;
   ReconnectAllowed:=False;
   FRefreshNow:=[];
+  FQueue.Start;
   RpcThread:=TRpcThread.Create;
   with RpcThread do begin
     FreeOnTerminate:=False;
