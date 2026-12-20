@@ -36,7 +36,7 @@ interface
 
 uses
   Classes, SysUtils, Forms, httpsend, syncobjs, fpjson, jsonparser, ssl_openssl,
-  ZStream, jsonscanner, Math;
+  Math;
 
 resourcestring
   sTransmissionAt = 'Transmission%s at %s:%s';
@@ -189,7 +189,7 @@ function EnsureOpenSSLLoaded(out ASSLName, AUtilName: string): boolean;
 
 implementation
 
-uses Main, ssl_openssl_lib, synafpc, blcksock;
+uses Main, ssl_openssl_lib, synafpc, blcksock, RpcResponse;
 
 var
   OpenSSLInitLock: TCriticalSection;
@@ -839,66 +839,6 @@ begin
   Result:=EnsureOpenSSLLoaded(ASSLName, AUtilName);
 end;
 
-type TGzipDecompressionStream=class(TDecompressionStream)
-public
-  constructor create(Asource:TStream);
-end;
-
-constructor TGzipDecompressionStream.create(Asource:TStream);
-var gzHeader:array[1..10] of byte;
-begin
-  {
-    paszlib is based on a relatively old zlib version that didn't implement
-    reading the gzip header. we "implement" this ourselves by skipping the first
-    10 bytes which is just enough for the data Transmission sends.
-  }
-  inherited create(Asource, True);
-  Asource.Read(gzHeader,sizeof(gzHeader));
-end;
-
-function DecompressGzipContent(source: TStream): TMemoryStream;
-var
-  buf : array[1..16384] of byte;
-  numRead : integer;
-  decomp : TGzipDecompressionStream;
-begin
-  decomp:=TGzipDecompressionStream.create(source);
-  try
-    Result:=TMemoryStream.create;
-    try
-      repeat
-        numRead:=decomp.read(buf,sizeof(buf));
-        Result.Write(buf,numRead);
-      until numRead < sizeof(buf);
-      Result.Position:=0;
-    except
-      FreeAndNil(Result);
-      raise;
-    end;
-  finally
-    decomp.Free;
-  end;
-end;
-
-function CreateJsonParser(serverResp : THTTPSend): TJSONParser;
-var decompressed : TMemoryStream;
-begin
-  if serverResp.Headers.IndexOf('Content-Encoding: gzip') <> -1 then
-  begin
-    { need to fully decompress as the parser relies on a working Seek() }
-    decompressed:=DecompressGzipContent(serverResp.Document);
-    try
-      Result:=TJSONParser.Create(decompressed, [joUTF8]);
-    finally
-      decompressed.Free;
-    end;
-  end
-  else
-  begin
-    Result:=TJSONParser.Create(serverResp.Document, [joUTF8]);
-  end;
-end;
-
 function TRpc.SendRequest(req: TJSONObject; ReturnArguments: boolean;
   ATimeOut: integer): TJSONObject;
 var
@@ -1070,7 +1010,7 @@ begin
         try
           try
             ClearExceptions(False);
-            jp:=CreateJsonParser(Http);
+            jp:=CreateRpcJsonParser(Http.Document, Http.Headers.Values['Content-Encoding']);
             { Clear under HttpLock before another request can reuse the shared
               HTTP document buffer; the parser has read all response data it
               needs. }
