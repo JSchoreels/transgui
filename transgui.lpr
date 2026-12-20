@@ -35,6 +35,9 @@ uses
   cthreads,
   {$ifdef darwin}
   maclocale,
+  {$ifdef LCLcocoa}
+  CocoaAll, MacMenuTracking,
+  {$endif}
   {$else}
   clocale,
   {$endif}
@@ -62,5 +65,14 @@ begin
   Application.MainFormOnTaskBar:=true;  // make taskbar button follow main form monitor
 {$endif}
 
-  Application.Run;
+  {$ifdef LCLcocoa}
+  WatchMainMenu(NSApplication(NSApp));
+  try
+  {$endif}
+    Application.Run;
+  {$ifdef LCLcocoa}
+  finally
+    StopWatchingMainMenu;
+  end;
+  {$endif}
 end.
